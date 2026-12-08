@@ -23,13 +23,6 @@ plugins=(
   zsh-better-npm-completion
 )
 
-if type "xbindkeys" > /dev/null; then
-  xbindkeys -f ~/.xbindkeysrc
-fi
-
-if type "zoxide" >  /dev/null; then
-  eval "$(zoxide init --cmd ${ZOXIDE_CMD_OVERRIDE:-z} zsh)"
-fi
 
 
 for file in $(find ~ -maxdepth 1 -name '*.env' -type f -prune | sort -nr  | tac ); do
@@ -40,6 +33,15 @@ export PATH="$HOME/.local/bin:$HOME/.dotfiles/bin:$PATH"
 
 [[ ! -f ~/.dotfiles/zsh/index.zsh ]] || source ~/.dotfiles/zsh/index.zsh
 [[ ! -f ~/${LOCALENV}.zsh ]] || source ~/${LOCALENV}.zsh
+
+if type "xbindkeys" > /dev/null; then
+  xbindkeys -f ~/.xbindkeysrc
+fi
+
+if type "zoxide" >  /dev/null; then
+  eval "$(zoxide init --cmd ${ZOXIDE_CMD_OVERRIDE:-z} zsh)"
+fi
+
 
 source $ZSH/oh-my-zsh.sh
 

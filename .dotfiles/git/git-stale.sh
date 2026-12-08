@@ -27,9 +27,27 @@ mergeRequests=[]
 if type "glab" &> /dev/null; then
   mergeRequests=$(glab mr list | cat)
 fi
-allBranches=$(git branch --format='%(refname:short)' -r | egrep -v "(^\*|master|main|dev|develop|development|head|HEAD|origin)$")
 defaultbranch=$(git branch-default)
-merged=$(git branch --format='%(refname:short)' -r --merged $defaultbranch | egrep -v "(^\*|master|main|dev|develop|development|head|HEAD|origin)$")
+
+# protected branches are defined in git-keep-branches.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/git-keep-branches.sh"
+keep_load "$defaultbranch"
+
+# reads remote branches (origin/foo) from stdin, prints the unprotected ones
+unprotected_remote_branches() {
+  local b
+  while IFS= read -r b; do
+    case "$b" in
+      ""|HEAD|*/HEAD|origin) continue ;;
+    esac
+    if ! keep_is_protected "${b#*/}"; then
+      echo "$b"
+    fi
+  done
+}
+
+allBranches=$(git branch --format='%(refname:short)' -r | unprotected_remote_branches)
+merged=$(git branch --format='%(refname:short)' -r --merged $defaultbranch | unprotected_remote_branches)
 
 for branch in ${allBranches[@]}; do
   noOriginBranch=$(echo $branch | sed 's;origin/;;g')
