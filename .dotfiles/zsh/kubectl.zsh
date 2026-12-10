@@ -5,6 +5,7 @@ if  (($asdfPlugins[(Ie)kubectl])); then
     if type "complete" > /dev/null; then
       complete -o default -F __start_kubectl k
     fi
+    source <(klog completion zsh)
   fi
 fi
 

@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# klog - pretty print JSON logs of all pods whose name contains a string
+#
+# Usage: klog <pod-substring> [-x [fields]] [-f] [-t lines] [-s since]
+#             [-n namespace] [--no-color] [-- extra kubectl logs args]
+#        kubectl logs ... | klog [-x [fields]] [-f] [--no-color]
+#        klog completion zsh   # print zsh completion (source <(klog completion zsh))
+#   -x [list]  show extra fields (comma separated names; all if omitted)
+#   -l LIST    only show these levels (comma separated, e.g. critical,warning)
+#   --error    shortcut for -l warning,critical,error
+#   -p         show pod names instead of deployment names (always shown)
+#   -f         follow/stream (unbuffered, fixed column widths)
+#   -t N       tail lines per pod (default 100, -1 = all)
+#   -s DUR     only logs newer than DUR (e.g. 10m, 1h)
+#   -n NS      namespace
+#   -w N       wrap messages at N columns (default: terminal width, 0/--no-wrap = off)
+#
+# Time: today = time only, this year = "MM-DD time", older = "YYYY-MM-DD time".
+# Level NOTIFICATION is displayed as INFO to keep the level column narrow.
+#
+# Env: KLOG_FIELDS  comma separated extra fields that are always shown if present
+#                   (e.g. export KLOG_FIELDS=context-id,thread-context-instance)
+
+read -r -d '' JQ_FORMAT <<'EOF'
+  def col($lvl):
+    if $color == 0 then ""
+    else ($lvl | tostring | ascii_downcase) as $l
+      | if   ($l | test("crit|fatal|error|panic")) then "\u001b[1;31m"
+        elif ($l | test("warn"))                   then "\u001b[33m"
+        elif ($l | test("notif|info"))             then ""
+        elif ($l | test("debug"))                  then "\u001b[38;5;130m"
+        elif ($l | test("trace"))                  then "\u001b[36m"
+        else "" end
+    end;
+  def reset: if $color == 0 then "" else "\u001b[0m" end;
+  def dim:   if $color == 0 then "" else "\u001b[2m" end;
+  def keycol: if $color == 0 then "" else "\u001b[38;5;128m" end;
+  def pad($w):
+    tostring | length as $n
+    | if $n < $w then . + "                                                                "[0:($w - $n)]
+      else . end;
+
+  def shorttime:
+    tostring as $s
+    | if ($s | test("^\\d{4}-\\d\\d-\\d\\dT")) then
+        ($s[11:] | sub("(Z|[+-]\\d\\d:?\\d\\d)$"; "")) as $t
+        | if   $s[0:10] == $today then $t
+          elif $s[0:4]  == $today[0:4] then $s[5:10] + " " + $t
+          else $s[0:10] + " " + $t end
+      else $s end;
+
+  # drop replicaset hash, keep pod id: app-7d9c8b6f5-x2k4p -> app-x2k4p
+  def shortpod: sub("-[a-z0-9]{6,10}-(?<id>[a-z0-9]{5})$"; "-\(.id)");
+  # deployment name from pod name: app-7d9c8b6f5-x2k4p -> app, statefulset db-0 -> db
+  def depname:
+    if test("-[a-z0-9]{6,10}-[a-z0-9]{5}$") then sub("-[a-z0-9]{6,10}-[a-z0-9]{5}$"; "")
+    else sub("-[0-9]+$"; "") end;
+  # word wrap a line to $w characters (long words are cut)
+  def chunks($w): if length <= $w then [.] else [.[0:$w]] + (.[$w:] | chunks($w)) end;
+  def wrapline($w):
+    (split(" ") | map(chunks($w)) | flatten) as $words
+    | reduce $words[] as $word ([""];
+        .[-1] as $last
+        | if $last == "" then .[-1] = $word
+          elif ($last | length) + 1 + ($word | length) <= $w then .[-1] = $last + " " + $word
+          else . + [$word] end)
+    | join("\n");
+  def indent($n): [range($n) | " "] | join("");
+  # wrap message to $w columns; continuation lines are indented by $pl
+  def wrapmsg($w; $pl):
+    (if $width > 0 and $w >= 20 then split("\n") | map(wrapline($w)) | join("\n") else . end)
+    | gsub("\n"; "\n" + indent($pl));
+
+  # canonical level name, so "warn", "WARNING" and "warning" are the same
+  def canon:
+    ascii_downcase
+    | if   test("crit|fatal|panic|severe") then "critical"
+      elif test("^err")                    then "error"
+      elif test("warn")                    then "warning"
+      elif test("notif|info")              then "notification"
+      else . end;
+  # level filter: no filter given = keep everything, otherwise JSON lines with a listed level
+  def keep($r):
+    ($levels | length) == 0
+    or (($r.o | type) == "object" and ($levels | map(canon) | index($r.lvl | canon)) != null);
+  # name shown in the app column
+  def appname($r): if $podmode == 1 then $r.pod else $r.dep end;
+
+  # split a raw line into its parts
+  def parse:
+    . as $line
+    | (capture("^(?<app>\\[[^\\]]+\\]) (?<json>.*)$") // {app: null, json: .}) as $p
+    | ($p.json | try fromjson catch null) as $o
+    | ($p.app | if . == null then null
+                else capture("^\\[(pod/)?(?<pod>[^/\\]]+)").pod end) as $name
+    | {line: $line, o: $o,
+       pod: (if $name == null then null else "[" + ($name | shortpod) + "]" end),
+       dep: (if $name == null then null else "[" + ($name | depname) + "]" end)}
+    | if (.o | type) == "object" then
+        . + {lvl:  (.o.level // .o.severity // .o.lvl // "" | tostring),
+             lvld: (.o.level // .o.severity // .o.lvl // "" | tostring | ascii_upcase
+                    | if . == "NOTIFICATION" then "INFO" else . end),
+             time: (.o.time // .o.timestamp // .o.ts // .o["@timestamp"] // "" | shorttime),
+             msg:  (.o.msg // .o.message // "" | tostring)}
+      else . end;
+
+  ["level","severity","lvl","time","timestamp","ts","@timestamp","msg","message"] as $core
+  | def render($r; $tw; $lw; $aw; $sa):
+      if ($r.o | type) != "object" then $r.line
+      else
+        ($fields | split(",") | map(select(. != ""))) as $want
+        | ($show == 1 and $want == []) as $all
+        | ($r.o | to_entries | map(select(
+              if $all then (.key | IN($core[]) | not)
+              else (.key | IN($want[], $defaults[])) end))) as $extra
+        | col($r.lvl) as $c
+        | (if $sa and ($aw > 0 or appname($r) != null) then 1 + $aw else 0 end) as $ac
+        | ($tw + 1 + $lw + $ac + 1) as $pl
+        | ($r.msg | wrapmsg($width - $pl; $pl)) as $msg
+        | (dim + ($r.time | pad($tw)) + reset)
+          + " " + $c + ($r.lvld | pad($lw)) + reset
+          + (if $ac > 0
+             then " " + dim + (appname($r) // "" | pad($aw)) + reset else "" end)
+          + " " + $msg
+          + ($extra | map("\n    " + keycol + .key + reset + ": "
+               + (.value | if type == "string" then . else tojson end)) | join(""))
+      end;
+
+  if $slurp == 1 then
+    # buffered: compute column widths from all lines
+    (split("\n") | map(select(length > 0) | parse | select(keep(.)))) as $rs
+    | ($rs | map(select((.o | type) == "object"))) as $objs
+    | ($objs | map(.time | length) | max // 12) as $tw
+    | ($objs | map(.lvld | length) | max // 8) as $lw
+    | ($rs | map(appname(.) // "" | length) | max // 0) as $aw
+    # app column only when several deployments are present (or pod names requested)
+    | ($podmode == 1 or ($rs | map(.dep | select(. != null)) | unique | length) > 1) as $sa
+    | $rs[] | render(.; $tw; $lw; $aw; $sa)
+  else
+    # streaming: fixed widths, app width from the known pod names
+    ($podnames | map(if $podmode == 1 then shortpod else depname end | length + 2) | max // 0) as $aw
+    | ($podmode == 1 or ($podnames | length) == 0
+       or ($podnames | map(depname) | unique | length) > 1) as $sa
+    | parse | select(keep(.)) | render(.; 12; 8; $aw; $sa)
+  end
+EOF
+
+# prefix lines with their sort key (timestamp), tab separated
+read -r -d '' JQ_KEY <<'EOF'
+  . as $line
+  | (capture("^(?<app>\\[[^\\]]+\\]) (?<json>.*)$") // {json: .}) as $p
+  | ($p.json | try fromjson catch null) as $o
+  | (if ($o | type) == "object"
+     then ($o.timestamp // $o.time // $o.ts // $o["@timestamp"] // "") else "" end
+     | tostring) + "\t" + $line
+EOF
+
+if [ "${1:-}" = completion ]; then
+  case "${2:-}" in
+    zsh)
+      cat <<'ZSH_COMPLETION'
+#compdef klog
+
+_klog_pods() {
+  local -a pods nsarg
+  local i
+  for ((i = 1; i < ${#words}; i++)); do
+    if [[ ${words[i]} == -n || ${words[i]} == --namespace ]]; then
+      nsarg=(-n ${words[i+1]})
+    fi
+  done
+  pods=(${(f)"$(kubectl get pods $nsarg --no-headers -o custom-columns=:metadata.name 2>/dev/null)"})
+  compadd -X 'pod' -a pods
+}
+
+_klog_namespaces() {
+  local -a namespaces
+  namespaces=(${(f)"$(kubectl get namespaces --no-headers -o custom-columns=:metadata.name 2>/dev/null)"})
+  compadd -X 'namespace' -a namespaces
+}
+
+_klog_levels() {
+  _values -s , level critical error warning notification debug trace
+}
+
+_klog() {
+  _arguments -s \
+    '1:pod name substring:_klog_pods' \
+    '-x[show extra fields (optional comma separated list)]' \
+    '--extra[show extra fields (optional comma separated list)]' \
+    '(-l --level)'{-l,--level}'[only show these levels (comma separated)]:level:_klog_levels' \
+    '--error[only warning, critical and error]' \
+    '(-p --pod)'{-p,--pod}'[show pod names instead of deployment names]' \
+    '(-f --follow)'{-f,--follow}'[follow logs]' \
+    '(-t --tail)'{-t,--tail}'[tail lines per pod]:lines:' \
+    '(-s --since)'{-s,--since}'[only logs newer than duration]:duration (e.g. 10m, 1h):' \
+    '(-n --namespace)'{-n,--namespace}'[namespace]:namespace:_klog_namespaces' \
+    '(-w --width)'{-w,--width}'[wrap messages at N columns (0 = off)]:columns:' \
+    '--no-wrap[do not wrap long messages]' \
+    '--no-color[disable colors]' \
+    '(- *)'{-h,--help}'[show help]'
+}
+
+compdef _klog klog
+ZSH_COMPLETION
+      exit 0 ;;
+    *) echo "usage: klog completion zsh" >&2; exit 1 ;;
+  esac
+fi
+
+show=0; width=auto; podmode=0; levels=""; fields=""; color=1; follow=0; tail=100; since=""; pattern=""
+ns=(); extra=()
+
+if [ $# -gt 0 ] && [[ "$1" != -* ]]; then pattern=$1; shift; fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -x|--extra)
+      show=1
+      if [ -n "${2:-}" ] && [[ "$2" != -* ]]; then fields=$2; shift; fi ;;
+    -l|--level)   levels="${levels:+$levels,}$2"; shift ;;
+    --error)      levels="${levels:+$levels,}warning,critical,error" ;;
+    -w|--width)   width=$2; shift ;;
+    --no-wrap)    width=0 ;;
+    -p|--pod)     podmode=1 ;;
+    -f|--follow)  follow=1 ;;
+    -t|--tail)    tail=$2; shift ;;
+    -s|--since)   since=$2; shift ;;
+    -n|--namespace) ns=(-n "$2"); shift ;;
+    --no-color)   color=0 ;;
+    -h|--help)    sed -n '2,23p' "$0"; exit 0 ;;
+    --)           shift; extra=("$@"); break ;;
+    *) echo "unknown option: $1" >&2; exit 1 ;;
+  esac
+  shift
+done
+
+# wrap width: terminal width when printing to a terminal, otherwise no wrapping
+if [ "$width" = auto ]; then
+  if [ -t 1 ]; then width=$(tput cols 2>/dev/null || echo 0); else width=0; fi
+fi
+
+# format <slurp 0|1> [podname...]
+# slurp=1 buffers all input to align columns, 0 streams with fixed widths
+format() {
+  local slurp=$1; shift
+  local flags=(-R -r)
+  [ "$slurp" = 1 ] && flags+=(-s)
+  jq "${flags[@]}" --argjson show "$show" --arg fields "$fields" \
+     --argjson color "$color" --arg today "$(date +%F)" \
+     --argjson slurp "$slurp" --argjson width "$width" --argjson podmode "$podmode" \
+     --argjson levels "$(jq -n -c --arg l "$levels" '$l | split(",") | map(select(. != ""))')" \
+     --argjson defaults "$(jq -n -c --arg l "${KLOG_FIELDS:-}" '$l | split(",") | map(select(. != ""))')" \
+     --argjson podnames "$(jq -n -c '$ARGS.positional' --args "$@")" \
+     "$JQ_FORMAT"
+}
+
+# no pattern: act as a stdin filter (buffered unless -f)
+if [ -z "$pattern" ]; then format $((1 - follow)); exit; fi
+
+mapfile -t pods < <(kubectl get pods "${ns[@]}" --no-headers -o custom-columns=:metadata.name \
+                    | grep -F -- "$pattern")
+if [ ${#pods[@]} -eq 0 ]; then
+  echo "klog: no pods matching '$pattern'" >&2; exit 1
+fi
+echo "klog: ${#pods[@]} pod(s): ${pods[*]}" >&2
+
+args=(--prefix --all-containers --tail="$tail")
+[ -n "$since" ] && args+=(--since="$since")
+[ "$follow" = 1 ] && args+=(-f)
+
+trap 'kill $(jobs -p) 2>/dev/null' EXIT INT TERM
+
+run() {
+  for pod in "${pods[@]}"; do
+    kubectl logs "${ns[@]}" "$pod" "${args[@]}" "${extra[@]}" &
+  done
+  wait
+}
+
+if [ "$follow" = 1 ]; then
+  run | format 0 "${pods[@]}"
+else
+  run | jq -R -r "$JQ_KEY" | sort -s -t$'\t' -k1,1 | cut -f2- | format 1
+fi
