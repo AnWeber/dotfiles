@@ -11,8 +11,9 @@
 #                                      list the comments of the ticket
 #        ji comment add [-m text] [-i ticket]
 #                                      add a comment (text from -m, the arguments, stdin or $EDITOR)
-#        ji list [--me|--mine] [--bug] [-s sprint] [--done] [--merge] [-l lane] [--pager]
-#                                      the tickets of the current sprint, grouped by status
+#        ji list [--me|--mine] [--bug] [-s sprint] [--filter f|--prod] [--done] [--merge] [-l lane] [--pager]
+#                                      the tickets of the current sprint (or of a jira filter),
+#                                      grouped by status
 #        ji status [-i ticket]         show the status of the ticket and where it can go
 #        ji status next [-i ticket]    move the ticket one step forward (JI_STATUS_FLOW)
 #        ji status set <status> [-i ticket]
@@ -52,6 +53,7 @@
 #      JI_STATUS_DONE  statuses "ji list" hides until --done (comma separated, default
 #                      "Done,Closed,2nd Review", empty = hide none)
 #      JI_STATUS_MERGE statuses "ji list" hides until --merge (default "To Merge", empty = none)
+#      JI_LIST_FILTER_PROD  jira filter (id or exact name) "ji list --prod" shows
 #      JI_BUG_SPRINT   sprint (id or exact name) "ji list --bug" shows, e.g. "INV I - Bug Prio"
 #      JI_CACHE_TTL    seconds sprint lookups and "who am I" are cached in ~/.cache/ji (default 60,
 #                      0 = no cache)
@@ -174,10 +176,10 @@ The tickets of a sprint, grouped by status, one line each, ordered by priority (
 first), as a grid:
 
   In Progress (2)
-    COM-75830  Patrick Hoyer  [Sperrprofile]  Summary of the ticket
-    key        assignee       swimlane         summary
+    COM-75830  Patrick Hoyer  INV,IAM  [Sperrprofile]  Summary of the ticket
+    key        assignee       component  swimlane         summary
 
-The key is a link to the ticket. Your own tickets are yellow, unassigned ones red. The
+The component is shortened: the first 3 letters of up to 3 components. The key is a link to the ticket. Your own tickets are yellow, unassigned ones red. The
 swimlane is the label of the ticket. Both are hidden by default: tickets in the status
 statuses of $JI_STATUS_DONE (default "Done,Closed,2nd Review", --done shows them), and
 tickets in the statuses of $JI_STATUS_MERGE (default "To Merge", --merge shows them).
@@ -191,11 +193,16 @@ Merge,Done"). Statuses that are not in it come after, sorted by category and nam
 The sprint is the sprint of the ticket of -i or of the current branch. If there is
 none, ji asks. With -s or --bug another sprint is used.
 
+With --filter (or --prod) the tickets of a saved jira filter are listed instead of a
+sprint. The filter is given by id or exact name.
+
 Options:
   --me             only your own tickets of the sprint (without the assignee column)
   --mine           your own tickets of all sprints (not only the current one)
   --bug            the sprint $JI_BUG_SPRINT (id or exact name, e.g. "INV I - Bug Prio")
   -s, --sprint S   sprint by id or exact name
+  --filter F       the tickets of the jira filter F (id or exact name) instead of a sprint
+  --prod           same as --filter "$JI_LIST_FILTER_PROD"
   --done           also list tickets in the statuses of $JI_STATUS_DONE
   --merge          also list tickets in $JI_STATUS_MERGE
   -l, --lane NAME  only tickets with a swimlane (label) containing NAME
@@ -208,6 +215,8 @@ Examples:
   ji list --me
   ji list --bug --me
   ji list -s 9696 -l sperr
+  ji list --filter 12345 --me
+  ji list --prod
 EOF
     ;;
     start) cat <<'EOF'
@@ -368,8 +377,10 @@ _ji() {
         work) _arguments $issue '1:work time:(1h 2h 4h 0.5h list)' \
                 '--week[(list) worklogs since monday]' ;;
         list) _arguments $issue \
-                '(-s --sprint --bug)'{-s,--sprint}'[sprint (id or exact name)]:sprint:' \
-                '(-s --sprint --bug)--bug[use the sprint of JI_BUG_SPRINT]' \
+                '(-s --sprint --bug --filter --prod)'{-s,--sprint}'[sprint (id or exact name)]:sprint:' \
+                '(-s --sprint --bug --filter --prod)--bug[use the sprint of JI_BUG_SPRINT]' \
+                '(-s --sprint --bug --filter --prod)--filter[tickets of a jira filter (id or exact name)]:filter:' \
+                '(-s --sprint --bug --filter --prod)--prod[tickets of the filter JI_LIST_FILTER_PROD]' \
                 '--me[only your own tickets of the sprint]' \
                 '--mine[your own tickets of all sprints]' \
                 '--done[also list tickets in JI_STATUS_DONE]' \
@@ -918,6 +929,20 @@ pick_sprint() {
   sprintName=${sprint#*$'\t'}
 }
 
+# jira filter given by id or exact name: sets filterJql (value for "filter = ...") and filterName
+# (declare them local in the caller)
+filter_ref() {
+  local what=$1
+  if [[ "$what" =~ ^[0-9]+$ ]]; then
+    filterName=$(jira_api GET "filter/$what" | jq -r '.name // empty') || die "filter $what not found"
+    [ -n "$filterName" ] || die "filter $what not found"
+    filterJql=$what
+  else
+    filterName=$what
+    filterJql=$(jq -rn --arg n "$what" '"\"" + ($n | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\""')
+  fi
+}
+
 # the tickets of a sprint, grouped by status: key | assignee | swimlane | summary
 JQ_LIST=$(cat <<'EOF'
 def padr($n): . + sp([$n - length, 0] | max);
@@ -934,7 +959,9 @@ def catRank: if . == "new" then 0 elif . == "done" then 2 else 1 end;
           cat: (.fields.status.statusCategory.key // ""),
           assignee: .fields.assignee.displayName,
           login: ((.fields.assignee.name // .fields.assignee.key // "") | ascii_downcase),
-          lane: ((.fields.labels // []) | join(", "))})) as $all
+          lane: ((.fields.labels // []) | join(", ")),
+          comp: ((.fields.components // []) | map(.name // "" | gsub("^\\s+"; "") | .[0:3] | ascii_upcase)
+                 | map(select(. != "")) | .[0:3] | join(","))})) as $all
 | def names($v): $v | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""));
   (names($statusDone) | map(ascii_downcase)) as $doneL
 | (names($statusMerge) | map(ascii_downcase)) as $mergeL
@@ -951,9 +978,11 @@ def catRank: if . == "new" then 0 elif . == "done" then 2 else 1 end;
 | ($cards | map(.key | length) | max // 0) as $kw
 | (if $mine == 1 then 0 else ([($cards | map((.assignee // "unassigned") | length) | max // 0), 22] | min) end) as $aw
 | (if $mine == 1 then 0 else $aw + 2 end) as $awcol
+| ($cards | map(.comp | length) | max // 0) as $cw0
+| (if $cw0 > 0 and ($width - 2 - $kw - $awcol - $cw0 - 2 - 20) >= 0 then $cw0 else 0 end) as $cw
 | ([($cards | map(if .lane == "" then 0 else (.lane | trunc(26) | length) + 2 end) | max // 0), 26] | min) as $lw0
-| ([[$lw0, $width - 2 - $kw - $awcol - 4 - 20] | min, 0] | max) as $lw
-| ([$width - 2 - $kw - $awcol - (if $lw > 0 then $lw + 2 else 0 end) - 2, 20] | max) as $sw
+| ([[$lw0, $width - 2 - $kw - $awcol - (if $cw > 0 then $cw + 2 else 0 end) - 4 - 20] | min, 0] | max) as $lw
+| ([$width - 2 - $kw - $awcol - (if $cw > 0 then $cw + 2 else 0 end) - (if $lw > 0 then $lw + 2 else 0 end) - 2, 20] | max) as $sw
 | def cardline:
     ((.assignee // "unassigned") | trunc($aw)) as $who
     | (if .lane != "" then "[" + (.lane | trunc(26)) + "]" else "" end | trunc($lw)) as $lane
@@ -962,6 +991,7 @@ def catRank: if . == "new" then 0 elif . == "done" then 2 else 1 end;
          else "  " + col(if .assignee == null then P.err
                          elif $me != "" and .login == $me then P.em
                          else P.ok end; $who | padr($aw)) end)
+      + (if $cw > 0 then "  " + col(P.link; .comp | padr($cw)) else "" end)
       + (if $lw > 0 then "  " + col(P.head; $lane | padr($lw)) else "" end)
       + "  " + col(P.sum; .summary | trunc($sw));
   (col(P.head; (if $mine == 1 then "Your tickets" else "Tickets" end) + " · \($sprint)")
@@ -977,13 +1007,16 @@ EOF
 DEFAULT_STATUS_DONE="Done,Closed,2nd Review"
 
 cmd_list() {
-  local showDone=0 showMerge=0 mine=0 allSprints=0 bug=0 pager=0 laneFilter="" sprintArg="" a
+  local showDone=0 showMerge=0 mine=0 allSprints=0 bug=0 pager=0 laneFilter="" sprintArg="" filterArg="" prod=0 a
   while [ $# -gt 0 ]; do
     a=$1
     case "$a" in
       --me) mine=1 ;;
       --mine) mine=1; allSprints=1 ;;
       --bug) bug=1 ;;
+      --prod) prod=1 ;;
+      --filter) [ $# -ge 2 ] || die "$a needs a filter id or name"; filterArg=$2; shift ;;
+      --filter=*) filterArg=${a#--filter=} ;;
       --done) showDone=1 ;;
       --merge) showMerge=1 ;;
       --pager) pager=1 ;;
@@ -996,15 +1029,31 @@ cmd_list() {
   if [ "$allSprints" = 1 ]; then
     if [ "$bug" = 1 ] || [ -n "$sprintArg" ]; then die "--mine lists all sprints, it cannot be combined with -s or --bug"; fi
   fi
+  if [ "$prod" = 1 ]; then
+    [ -z "$filterArg" ] || die "use either --filter or --prod"
+    [ -n "${JI_LIST_FILTER_PROD:-}" ] || die "JI_LIST_FILTER_PROD is not set (jira filter id or exact name)"
+    filterArg=$JI_LIST_FILTER_PROD
+  fi
+  if [ -n "$filterArg" ]; then
+    if [ "$bug" = 1 ] || [ -n "$sprintArg" ] || [ "$allSprints" = 1 ]; then
+      die "--filter/--prod cannot be combined with -s, --bug or --mine (use --me for your own tickets)"
+    fi
+  fi
   if [ "$bug" = 1 ]; then
     [ -z "$sprintArg" ] || die "use either -s or --bug"
     [ -n "${JI_BUG_SPRINT:-}" ] || die "JI_BUG_SPRINT is not set (sprint id or exact name, e.g. \"INV I - Bug Prio\")"
     sprintArg=$JI_BUG_SPRINT
   fi
 
-  local ticket="" sprintJql sprintName jql json width maxRows out meLogin=""
+  local ticket="" sprintJql sprintName filterName jql json width maxRows out meLogin=""
   local statusDone=${JI_STATUS_DONE-$DEFAULT_STATUS_DONE} statusMerge=${JI_STATUS_MERGE-To Merge}
-  if [ "$allSprints" = 1 ]; then
+  if [ -n "$filterArg" ]; then
+    local filterJql
+    filter_ref "$filterArg"
+    jql="filter = $filterJql"
+    sprintName="filter $filterName"
+    if [ "$mine" = 1 ]; then jql+=" AND assignee = currentUser()"; fi
+  elif [ "$allSprints" = 1 ]; then
     sprintName="all sprints"
     jql="assignee = currentUser()"
     if [ "$showDone" != 1 ] && [ -n "$statusDone" ]; then
@@ -1019,7 +1068,7 @@ cmd_list() {
   jql+=" ORDER BY priority DESC, Rank ASC"
   compute_limits
   json=$(jira_api POST search "$(jq -n -c --arg jql "$jql" \
-    '{jql: $jql, maxResults: 500, fields: ["summary", "status", "assignee", "labels"]}')")
+    '{jql: $jql, maxResults: 500, fields: ["summary", "status", "assignee", "labels", "components"]}')")
   # who you are, to show your own tickets in another color (optional)
   if [ "$mine" != 1 ]; then
     meLogin=$(me_json 2>/dev/null | jq -r '.name // .key // empty | ascii_downcase' 2>/dev/null || true)
