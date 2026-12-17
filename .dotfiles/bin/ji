@@ -1,0 +1,1507 @@
+#!/usr/bin/env bash
+# ji - small helpers around jira and the jira ticket of the current branch
+#
+# Usage: ji open [--arm] [-i ticket]   open the ticket in the browser
+#                                      --arm opens the ARM ticket linked to the (COM) ticket
+#        ji view [--comment] [--full|--pager] [-i ticket]
+#                                      show the ticket in the terminal, cut to the terminal
+#                                      height (--full shows everything, --pager uses a pager),
+#                                      --comment adds the last comment
+#        ji comment [-n N] [--full|--pager] [-i ticket]
+#                                      list the comments of the ticket
+#        ji comment add [-m text] [-i ticket]
+#                                      add a comment (text from -m, the arguments, stdin or $EDITOR)
+#        ji list [--me|--mine] [--bug] [-s sprint] [--done] [--merge] [-l lane] [--pager]
+#                                      the tickets of the current sprint, grouped by status
+#        ji status [-i ticket]         show the status of the ticket and where it can go
+#        ji status next [-i ticket]    move the ticket one step forward (JI_STATUS_FLOW)
+#        ji status set <status> [-i ticket]
+#                                      move the ticket to a valid status
+#        ji start [-i ticket]          Open/Preparing/Ready -> In Progress, assign to you if nobody is
+#        ji assign [me|none|user] [-i ticket]
+#                                      assign the ticket (default: to you)
+#        ji work [time] [-i ticket]    add a worklog to the ticket (default 1h, e.g. 30m, 0.5h, 2h)
+#        ji work list [--week]         your worklogs of today (or since monday) with the time per day
+#        ji link [-i ticket]           list all links of the ticket
+#        ji link add [-i ticket]       first link the gitlab MR of the current branch and the
+#                                      current kubectx dev space to the ticket, then list links
+#        ji completion zsh             print zsh completion (source <(ji completion zsh))
+#        ji help [command]             same as ji <command> --help
+#   -i, --issue TICKET   ticket to use, e.g. COM-1234 (default: ticket of the current branch,
+#                        found with git jira)
+#   -h, --help           show help, also per command: ji view --help
+#
+# "ji link" never changes the ticket, only "ji link add" does. It adds the MR link if it
+# is missing. If it added a link, it also moves the ticket from Open, Preparing or Ready to
+# "In Progress" (later statuses are left alone) and assigns it to you (if nobody is assigned).
+# A dev space link is only offered (y/N question) if the ticket has none yet; an existing
+# one is kept without asking.
+# The link list shows ARM tickets first, then COM tickets, then other issue links
+# and remote links (oldest first). Confluence pages, CI failure links and duplicates
+# are hidden, and only the 5 newest merge request links are shown (JI_MAX_MRS).
+#
+# Talks to the jira REST api directly (no jira-cli needed).
+# Env: JIRA_URL        base url of jira, e.g. https://jira.example.com
+#      JIRA_API_TOKEN  api token
+#      JIRA_AUTH_TYPE  bearer or basic (default basic)
+#      JIRA_LOGIN      user name, only needed for basic auth
+#      JI_MAX_MRS      number of merge request links "ji link" lists (default 5)
+#      JI_STATUS_FLOW  statuses in their order, e.g. "Open,Preparing,Ready,In Progress,Code Review,
+#                      Testing,Ready For Merge,Done": the order of the groups in "ji list" and
+#                      the steps of "ji status next"
+#      JI_STATUS_DONE  statuses "ji list" hides until --done (comma separated, default
+#                      "Done,Closed,2nd Review", empty = hide none)
+#      JI_STATUS_MERGE statuses "ji list" hides until --merge (default "To Merge", empty = none)
+#      JI_BUG_SPRINT   sprint (id or exact name) "ji list --bug" shows, e.g. "INV I - Bug Prio"
+#      JI_CACHE_TTL    seconds sprint lookups and "who am I" are cached in ~/.cache/ji (default 60,
+#                      0 = no cache)
+#      JI_VIEW_LINES   max terminal rows "ji view" prints (default: terminal height - 2,
+#                      0 = no limit; no limit when output is not a terminal)
+#      JI_PLANNED_FIELD  jira field with the planned version of an ARM ticket
+#                        (default customfield_15302 = "Planned Version")
+#      NO_COLOR        disable colors and clickable links
+
+set -eo pipefail
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+die() { echo "ji: $*" >&2; exit 1; }
+
+# help of one command (ji <command> --help, ji help <command>), the overview if none is given
+help_for() {
+  case "${1:-}" in
+    "") usage ;;
+    open) cat <<'EOF'
+Usage: ji open [--arm] [-i ticket]
+
+Open a ticket in the browser.
+
+Options:
+  --arm            open the ARM ticket linked to the (COM) ticket instead.
+                   That is the ticket with a "Requires" link to an ARM-* issue.
+  -i, --issue KEY  ticket to use (default: ticket of the current branch)
+  -h, --help       show this help
+
+Examples:
+  ji open                     ticket of the current branch
+  ji open --arm -i COM-1234   ARM ticket of COM-1234
+EOF
+    ;;
+    view) cat <<'EOF'
+Usage: ji view [--comment] [--full] [--pager] [-i ticket]
+
+Show a ticket in the terminal: summary, status, people, dates, the linked ARM
+ticket with its status and planned version, and the description.
+Jira wiki markup (headings, lists, tables, code, links, ...) is rendered with colors.
+
+The output is cut so that it fits into the terminal. A hint shows how many lines
+are missing. Use "ji comment" to read all comments.
+
+Options:
+  --comment        also show the last comment
+  --full           show everything, without cutting
+  --pager          show everything in a pager ($PAGER, default less)
+  -i, --issue KEY  ticket to use (default: ticket of the current branch)
+  -h, --help       show this help
+
+Environment:
+  JI_VIEW_LINES      max terminal rows to print (default: terminal height - 2,
+                     0 = no limit; no limit when output is not a terminal)
+  JI_PLANNED_FIELD   jira field with the planned version (default customfield_15302)
+  NO_COLOR           disable colors
+EOF
+    ;;
+    status) cat <<'EOF'
+Usage: ji status [-i ticket]
+       ji status next [-i ticket]
+       ji status set [status] [-i ticket]
+
+Show or change the status of a ticket.
+
+"ji status" shows the current status and the statuses the ticket can be moved to
+(the transitions jira allows right now), the next one of $JI_STATUS_FLOW first.
+
+"ji status next" moves the ticket one step forward: to the first status after the
+current one in $JI_STATUS_FLOW that jira allows right now. $JI_STATUS_FLOW is a comma
+separated list of statuses in their order, e.g.
+  Open,Preparing,Ready,In Progress,Code Review,Testing,Ready For Merge,Done
+It stops if the variable is not set, the current status is not in it, or no later
+status is possible. Then use "ji status set".
+
+"ji status set" moves the ticket to a status that jira allows. The name is matched
+case-insensitively, a part of it is enough if it is unique, e.g. ji status set review.
+Without a name you choose from the valid statuses. With a wrong name ji lists the
+valid ones. The zsh completion offers them too.
+
+Options:
+  -i, --issue KEY  ticket to use (default: ticket of the current branch)
+  -h, --help       show this help
+
+Examples:
+  ji status
+  ji status next
+  ji status set "In Progress"
+EOF
+    ;;
+    work) cat <<'EOF'
+Usage: ji work [time] [-i ticket]
+       ji work list [--week] [-i ticket]
+
+Add a worklog to a ticket.
+
+"ji work list" lists your own worklogs of today, or of this week (since monday) with
+--week: per day the tickets with the time you logged on them, the time per day and,
+for several days, the total. With -i only that ticket is listed.
+
+Arguments:
+  time             time spent, e.g. 30m, 0.5h, 1h, 2h (default: 1h)
+
+Options:
+  --week           (list) since monday instead of today only
+  -i, --issue KEY  ticket to use (default: ticket of the current branch)
+  -h, --help       show this help
+
+Examples:
+  ji work             log 1h on the ticket of the current branch
+  ji work 0.5h -i COM-1234
+  ji work list        what did I log today?
+  ji work list --week
+EOF
+    ;;
+    list) cat <<'EOF'
+Usage: ji list [options]
+
+The tickets of a sprint, grouped by status, one line each, ordered by priority (highest
+first), as a grid:
+
+  In Progress (2)
+    COM-75830  Patrick Hoyer  [Sperrprofile]  Summary of the ticket
+    key        assignee       swimlane         summary
+
+The key is a link to the ticket. Your own tickets are yellow, unassigned ones red. The
+swimlane is the label of the ticket. Both are hidden by default: tickets in the status
+statuses of $JI_STATUS_DONE (default "Done,Closed,2nd Review", --done shows them), and
+tickets in the statuses of $JI_STATUS_MERGE (default "To Merge", --merge shows them).
+Both are comma separated lists of status names; empty means none. The title line tells
+how many are hidden.
+
+The groups are sorted like $JI_STATUS_FLOW (a comma separated list of statuses in
+their order, e.g. "Open,Preparing,Ready,In Progress,Code Review,Testing,Ready For
+Merge,Done"). Statuses that are not in it come after, sorted by category and name.
+
+The sprint is the sprint of the ticket of -i or of the current branch. If there is
+none, ji asks. With -s or --bug another sprint is used.
+
+Options:
+  --me             only your own tickets of the sprint (without the assignee column)
+  --mine           your own tickets of all sprints (not only the current one)
+  --bug            the sprint $JI_BUG_SPRINT (id or exact name, e.g. "INV I - Bug Prio")
+  -s, --sprint S   sprint by id or exact name
+  --done           also list tickets in the statuses of $JI_STATUS_DONE
+  --merge          also list tickets in $JI_STATUS_MERGE
+  -l, --lane NAME  only tickets with a swimlane (label) containing NAME
+  --pager          show everything in a pager ($PAGER, default less)
+  -i, --issue KEY  ticket to take the sprint from (default: ticket of the current branch)
+  -h, --help       show this help
+
+Examples:
+  ji list
+  ji list --me
+  ji list --bug --me
+  ji list -s 9696 -l sperr
+EOF
+    ;;
+    start) cat <<'EOF'
+Usage: ji start [-i ticket]
+
+Start working on a ticket: moves it to "In Progress" if it is in Open, Preparing or
+Ready (a ticket in a later status is never set back), and assigns it to you if nobody
+is assigned. The same happens when "ji link add" adds a link.
+
+Options:
+  -i, --issue KEY  ticket to use (default: ticket of the current branch)
+  -h, --help       show this help
+EOF
+    ;;
+    assign) cat <<'EOF'
+Usage: ji assign [me|none|user] [-i ticket]
+
+Assign a ticket. Without an argument (or with "me") it is assigned to you, "none"
+removes the assignee. Another user is found with the jira user search: the user name,
+the full name or a part of it is enough if it is unique.
+
+Options:
+  -i, --issue KEY  ticket to use (default: ticket of the current branch)
+  -h, --help       show this help
+
+Examples:
+  ji assign
+  ji assign none
+  ji assign hoyer
+EOF
+    ;;
+    link) cat <<'EOF'
+Usage: ji link [-i ticket]
+       ji link add [-i ticket]
+
+List all links of a ticket: ARM tickets first, then COM tickets, then other issue
+links and remote links (oldest first). Confluence pages, CI failure links and
+duplicates are hidden, and only the newest merge request links are shown.
+
+"ji link" never changes the ticket. "ji link add" first links the gitlab MR of the
+current branch (if it is not linked yet) and, after asking, the current kubectx dev
+space (only if the ticket has no dev space link yet), then lists the links.
+
+If "ji link add" added a link, it also moves the ticket to "In Progress" - but only if it
+is in Open, Preparing or Ready (a later status is never set back) - and assigns it to you
+if nobody is assigned. Nothing of that happens if all links existed already.
+
+Options:
+  -i, --issue KEY  ticket to use (default: ticket of the current branch)
+  -h, --help       show this help
+
+Environment:
+  JI_MAX_MRS       number of merge request links to list (default 5)
+  NO_COLOR         disable colors and clickable links
+EOF
+    ;;
+    comment) cat <<'EOF'
+Usage: ji comment [-n N] [--full] [--pager] [-i ticket]
+       ji comment add [-m text] [text...] [-i ticket]
+
+List the comments of a ticket, oldest first, with author, date and id. Jira wiki
+markup is rendered like in "ji view". The output is cut to the terminal height: the
+newest comments that fit are shown and a hint tells how many older ones are missing.
+
+"ji comment add" adds a comment. The text is taken from -m, from the remaining
+arguments, from stdin (when piped), or - if there is none - you write it in your
+editor ($VISUAL, $EDITOR, vi). An empty text adds nothing. The text is jira wiki
+markup, e.g. *bold*, {{code}}, [text|url], [~user].
+
+Options:
+  -n N             list only the N newest comments (default: as many as fit)
+  --full           list all comments, without cutting
+  --pager          list all comments in a pager ($PAGER, default less)
+  -m, --message    comment text for "add"
+  -i, --issue KEY  ticket to use (default: ticket of the current branch)
+  -h, --help       show this help
+
+Examples:
+  ji comment                          comments of the current ticket
+  ji comment -n 2 -i COM-1234
+  ji comment add "fixed in the MR"
+  ji comment add                      opens your editor
+  echo "deployed to dev01" | ji comment add
+EOF
+    ;;
+    completion) cat <<'EOF'
+Usage: ji completion zsh
+
+Print the zsh completion script. Add to your zshrc:
+  source <(ji completion zsh)
+EOF
+    ;;
+    help) cat <<'EOF'
+Usage: ji help [command]
+
+Show the overview, or the help of one command (same as ji <command> --help).
+EOF
+    ;;
+    *) die "no help for unknown command: $1" ;;
+  esac
+}
+
+if [ "${1:-}" = completion ]; then
+  case "${2:-}" in
+    zsh)
+      cat <<'ZSH_COMPLETION'
+#compdef ji
+
+_ji() {
+  local state
+  _arguments -C \
+    '(- *)'{-h,--help}'[show help]' \
+    '1:command:->command' \
+    '*::argument:->args'
+  case $state in
+    command)
+      local -a cmds
+      cmds=(
+        'open:open the ticket in the browser'
+        'view:show the ticket in the terminal'
+        'work:add a worklog to the ticket'
+        'status:show or change the status of the ticket ("status next", "status set")'
+        'list:the tickets of the current sprint, grouped by status'
+        'start:move the ticket to In Progress and assign it to you'
+        'assign:assign the ticket (default: to you)'
+        'link:list the links of the ticket ("link add": link MR and dev space)'
+        'comment:list the comments of the ticket ("comment add": add one)'
+        'completion:print shell completion'
+        'help:show help of a command'
+      )
+      _describe -t commands 'ji command' cmds ;;
+    args)
+      local -a issue
+      issue=('(-i --issue)'{-i,--issue}'[ticket to use (default: ticket of the branch)]:ticket:'
+             '(-h --help)'{-h,--help}'[show help of the command]')
+      case $words[1] in
+        link) _arguments $issue '1:action:(add)' ;;
+        open) _arguments $issue '--arm[open the ARM ticket of the ticket]' ;;
+        view) _arguments $issue \
+                '--comment[also show the last comment]' \
+                '--full[show everything, without cutting]' \
+                '--pager[show everything in a pager]' ;;
+        comment) _arguments $issue \
+                '1:action:(add)' \
+                '-n[list only the N newest comments]:number:' \
+                '(-m --message)'{-m,--message}'[comment text for add]:text:' \
+                '--full[show everything, without cutting]' \
+                '--pager[show everything in a pager]' ;;
+        status)
+          if [[ $words[2] == set ]] && (( CURRENT == 3 )); then
+            local -a st
+            st=("${(@f)$(ji status targets 2>/dev/null)}")
+            compadd -a st
+          else
+            _arguments $issue '1:action:(next set)'
+          fi ;;
+        help) _values 'command' open view work link comment status list start assign completion ;;
+        work) _arguments $issue '1:work time:(1h 2h 4h 0.5h list)' \
+                '--week[(list) worklogs since monday]' ;;
+        list) _arguments $issue \
+                '(-s --sprint --bug)'{-s,--sprint}'[sprint (id or exact name)]:sprint:' \
+                '(-s --sprint --bug)--bug[use the sprint of JI_BUG_SPRINT]' \
+                '--me[only your own tickets of the sprint]' \
+                '--mine[your own tickets of all sprints]' \
+                '--done[also list tickets in JI_STATUS_DONE]' \
+                '--merge[also list tickets in JI_STATUS_MERGE]' \
+                '(-l --lane)'{-l,--lane}'[only tickets with a swimlane (label) containing this name]:lane:' \
+                '--pager[show everything in a pager]' ;;
+        assign) _arguments $issue '1:user:(me none)' ;;
+        completion) compadd zsh ;;
+      esac ;;
+  esac
+}
+
+compdef _ji ji
+ZSH_COMPLETION
+      exit 0 ;;
+    -h|--help) help_for completion; exit 0 ;;
+    *) echo "usage: ji completion zsh" >&2; exit 1 ;;
+  esac
+fi
+
+# colors and clickable links (OSC 8) only on a terminal
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  color=1
+else
+  color=0
+fi
+
+# ticket from -i/--issue, otherwise the one of the current branch
+current_ticket() {
+  local t
+  if [ -n "$issue" ]; then t=$issue; else t=$(git jira); fi
+  [ -n "$t" ] || die "no jira ticket given (-i) and none in the current branch name"
+  echo "$t"
+}
+
+jira_base() {
+  [ -n "${JIRA_URL:-}" ] || die "JIRA_URL is not set"
+  echo "${JIRA_URL%/}"
+}
+
+# --- cache -------------------------------------------------------------------
+
+# Small cache for lookups that hardly change (sprints, who you are), in ~/.cache/ji.
+# JI_CACHE_TTL = seconds an entry is used (default 60, 0 = no cache).
+cache_ttl() {
+  local t=${JI_CACHE_TTL:-60}
+  [[ "$t" =~ ^[0-9]+$ ]] || t=60
+  echo "$t"
+}
+cache_file() { echo "${XDG_CACHE_HOME:-$HOME/.cache}/ji/${JIRA_URL//[^A-Za-z0-9]/_}/${1//[^A-Za-z0-9._-]/_}"; }
+
+# cache_get NAME [MAX_AGE]: print the cached text if it is younger than MAX_AGE seconds
+cache_get() {
+  local f age max
+  [ "$(cache_ttl)" -gt 0 ] || return 1
+  max=${2:-$(cache_ttl)}
+  f=$(cache_file "$1")
+  [ -s "$f" ] || return 1
+  age=$(( $(date +%s) - $(stat -c %Y "$f") ))
+  [ "$age" -lt "$max" ] || return 1
+  cat "$f"
+}
+
+cache_put() {
+  local f
+  [ "$(cache_ttl)" -gt 0 ] || return 0
+  f=$(cache_file "$1")
+  if mkdir -p "${f%/*}"; then printf '%s\n' "$2" > "$f"; fi
+}
+
+# jira_api METHOD PATH [JSON_BODY] - call the jira REST api, print the response
+# (PATH is relative to rest/api/2/, or starts with rest/ for other apis, e.g. the agile api)
+# On an http error the message of jira is printed and the function fails.
+jira_api() {
+  local method=$1 path=$2 body=${3:-} base res code msg
+  base=$(jira_base)
+  [ -n "${JIRA_API_TOKEN:-}" ] || die "JIRA_API_TOKEN is not set"
+  if [ "${JIRA_AUTH_TYPE:-basic}" != bearer ] && [ -z "${JIRA_LOGIN:-}" ]; then
+    die "JIRA_LOGIN is not set (needed for basic auth)"
+  fi
+  local args=(-sS -K - -X "$method" -w $'\n%{http_code}')
+  if [ -n "$body" ]; then
+    args+=(-H "Content-Type: application/json" --data-binary "$body")
+  fi
+  # credentials go through stdin so they do not show up in the process list
+  res=$(
+    if [ "${JIRA_AUTH_TYPE:-basic}" = bearer ]; then
+      printf 'header = "Authorization: Bearer %s"\n' "$JIRA_API_TOKEN"
+    else
+      printf 'user = "%s:%s"\n' "$JIRA_LOGIN" "$JIRA_API_TOKEN"
+    fi | curl "${args[@]}" "$base/$([[ "$path" == rest/* ]] || echo rest/api/2/)$path"
+  ) || return 1
+  code=${res##*$'\n'}
+  res=${res%$'\n'*}
+  if [[ "$code" =~ ^[0-9]+$ ]] && [ "$code" -ge 400 ]; then
+    msg=$(jq -r 'try ([.errorMessages[]?, (.errors // {} | to_entries[] | "\(.key): \(.value)"), .message?]
+                      | map(select(. != null and . != "")) | join("; ")) catch ""' <<<"$res" 2>/dev/null || true)
+    if [ "$code" = 401 ]; then msg="${msg:+$msg, }check JIRA_API_TOKEN and JIRA_AUTH_TYPE"; fi
+    echo "ji: jira $method /${path%%\?*}: HTTP $code${msg:+: $msg}" >&2
+    return 1
+  fi
+  printf '%s\n' "$res"
+}
+
+# who you are, as {name, key, displayName}; cached for a few minutes unless "fresh" is given
+me_json() {
+  local j
+  if [ "${1:-}" != fresh ] && j=$(cache_get me 600); then echo "$j"; return 0; fi
+  j=$(jira_api GET myself) || return 1
+  j=$(jq -c '{name, key, displayName}' <<<"$j")
+  cache_put me "$j"
+  echo "$j"
+}
+
+# ticket of -i or of the current branch, nothing if there is none (no error)
+optional_ticket() {
+  local t=$issue
+  if [ -z "$t" ]; then t=$(git jira 2>/dev/null || true); t=${t^^}; fi
+  if [[ "$t" =~ ^[A-Z][A-Z0-9]*-[0-9]+$ ]]; then echo "$t"; fi
+}
+
+# --- ji open -----------------------------------------------------------------
+
+# print the key of the ARM ticket linked to a ticket ("Requires" link to an ARM-* issue)
+JQ_ARM='[(.fields.issuelinks // [])[]
+         | select(.type.name == "Requires")
+         | (.inwardIssue // .outwardIssue).key
+         | select(startswith("ARM-"))] | first // empty'
+
+arm_ticket() {
+  jira_api GET "issue/$1?fields=issuelinks" | jq -r "$JQ_ARM"
+}
+
+cmd_open() {
+  local arm=0 ticket a
+  for a in "$@"; do
+    case "$a" in
+      --arm) arm=1 ;;
+      *) die "unknown argument for open: $a" ;;
+    esac
+  done
+  ticket=$(current_ticket)
+  if [ "$arm" = 1 ]; then
+    local com=$ticket
+    ticket=$(arm_ticket "$com")
+    [ -n "$ticket" ] || die "$com has no linked ARM ticket"
+    echo "ji: opening $ticket" >&2
+  fi
+  cmd.exe /c start "$(jira_base)/browse/${ticket}" &> /dev/null
+}
+
+# --- ji view -----------------------------------------------------------------
+
+# Renders the jira wiki markup of descriptions and comments for the terminal.
+# Bold is shown as color, no pager is used and long texts are cut after a few lines.
+JQ_LIB=$(cat <<'EOF'
+def col($c; $s): if $color == 1 then $c + $s + $reset else $s end;
+# color a part of a text and continue with the color $b (of the surrounding text) afterwards
+def cb($c; $s; $b): if $color == 1 then $c + $s + $reset + $b else $s end;
+def lnk($url; $s):
+  if $color == 1 then "\u001b]8;;" + $url + "\u001b\\" + $s + "\u001b]8;;\u001b\\" else $s end;
+def sp($n): [range(0; $n) | " "] | join("");
+def rep($s; $n): [range(0; $n) | $s] | join("");
+def trunc($n): if length > $n then .[0:([$n - 1, 0] | max)] + "…" else . end;
+def vis: gsub("\u001b\\]8;;[^\u001b]*\u001b\\\\"; "") | gsub("\u001b\\[[0-9;]*m"; "") | length;
+def fmt: (. // "")[0:16] | sub("T"; " ");
+# names of a version field (array of versions or a single one), "-" if empty
+def vnames:
+  (if . == null then [] elif type == "array" then . else [.] end)
+  | map(.name // .value // tostring) | if length == 0 then "-" else join(", ") end;
+
+def P: {dim: "\u001b[2m", head: "\u001b[35m", em: "\u001b[33m", ital: "\u001b[3m",
+        code: "\u001b[32m", link: "\u001b[36m", ok: "\u001b[32m", err: "\u001b[31m",
+        warn: "\u001b[33m", key: "\u001b[36m", sum: "\u001b[97m", grp: "\u001b[34m"};
+
+# inline markup of one line: *bold* _italic_ {{mono}} [text|url] [~user] !image.png! (x) ...
+def inline($b):
+  gsub("\\{color(:[^}]*)?\\}"; "")
+  | gsub("\\{(anchor|toc|status)[^}]*\\}"; "")
+  | gsub("&nbsp;"; " ")
+  | gsub("\\{\\{(?<t>.+?)\\}\\}"; cb(P.code; .t; $b))
+  | gsub("\\{\\*\\}(?<t>.+?)\\{\\*\\}"; cb(P.em; .t; $b))
+  | gsub("(?<![\\w*])\\*(?=\\S)(?<t>[^*]+?)(?<=\\S)\\*(?![\\w*])"; cb(P.em; .t; $b))
+  | gsub("\\{_\\}(?<t>.+?)\\{_\\}"; cb(P.ital; .t; $b))
+  | gsub("(?<!\\w)_(?=\\S)(?<t>[^_]+?)(?<=\\S)_(?!\\w)"; cb(P.ital; .t; $b))
+  | gsub("\\[~(?<n>[^\\]]+)\\]"; cb(P.link; "@" + .n; $b))
+  | gsub("\\[(?<t>[^\\]|]+)\\|(?<u>(?:https?://|mailto:|ftp://|/|#|\\^)[^\\]|]*|[A-Z][A-Z0-9]+-[0-9]+)(?:\\|[^\\]]*)?\\]";
+         cb(P.link; .t; $b) + " " + cb(P.dim; "(" + .u + ")"; $b))
+  | gsub("\\[(?<u>https?://[^\\]|]+)\\]"; .u)
+  | gsub("!(?<f>[^!\\s|]+\\.[A-Za-z0-9]{2,5})(?:\\|[^!]*)?!"; cb(P.dim; "[image: " + .f + "]"; $b))
+  | gsub("\\(/\\)"; cb(P.ok; "✓"; $b))
+  | gsub("\\(x\\)"; cb(P.err; "✗"; $b))
+  | gsub("\\(!\\)"; cb(P.warn; "⚠"; $b))
+  | gsub("\\(\\?\\)"; cb(P.warn; "?"; $b))
+  | gsub("\\(i\\)"; cb(P.link; "ℹ"; $b))
+  | gsub("(?<u>https?://[^\\s\\]|)<>\u001b]+)"; cb(P.link; .u; $b));
+
+# split the text into code blocks, tables and normal lines
+def flush: if (.tbl | length) > 0 then .out += [{t: "table", rows: .tbl}] | .tbl = [] else . end;
+def blocks:
+  (gsub("\r"; "") | split("\n")) as $ls
+  | reduce $ls[] as $l ({out: [], code: false, tbl: []};
+      if .code then
+        (if ($l | test("^\\s*\\{(code|noformat)(:[^}]*)?\\}\\s*$")) then .code = false
+         else .out += [{t: "code", s: $l}] end)
+      elif ($l | test("^\\s*\\{(code|noformat)(:[^}]*)?\\}\\s*$")) then flush | .code = true
+      elif ($l | test("^\\s*\\|")) then .tbl += [$l]
+      else flush | .out += [{t: "line", s: $l}] end)
+  | flush | .out;
+
+# ||header||header|  and  |cell|cell|  with aligned columns (unaligned if wider than the terminal)
+def tbl_render:
+  (.rows | map(sub("^\\s+"; "") | startswith("||") as $h
+      | {h: $h,
+         c: (sub("^\\|\\|?"; "") | sub("\\|+\\s*$"; "") | [splits("\\|\\|?")]
+             | map(sub("^\\s+"; "") | sub("\\s+$"; "")))}
+      | . as $r | .c = ($r.c | map(inline(if $r.h then P.em else "" end))))) as $rows
+  | ($rows | map(.c | length) | max) as $n
+  | [range(0; $n) as $i | ($rows | map(.c[$i] // "" | vis) | max)] as $w0
+  | ((2 + ($w0 | add) + 3 * ($n - 1)) <= $width) as $fit
+  | ($w0 | map(if $fit then . else 0 end)) as $w
+  | $rows[] as $r
+  | ([range(0; $n) as $i | ($r.c[$i] // "") as $c | $c + sp($w[$i] - ($c | vis))]
+     | map(if $r.h then col(P.em; .) else . end)
+     | "  " + join(col(P.dim; " │ "))),
+    (if $r.h and $fit then col(P.dim; "  " + ($w | map(rep("─"; .)) | join("─┼─"))) else empty end);
+
+def addline($s): .out += [$s];
+def line($s):
+  ($s | sub("\\s+$"; "")) as $l
+  | if $l == "" then .cnt = [] | addline("")
+    elif ($l | test("^\\s*\\{(quote|panel(:[^}]*)?)\\}\\s*$")) then .
+    elif ($l | test("^h[1-6]\\.\\s")) then
+      ($l | capture("^h(?<l>[1-6])\\.\\s*(?<t>.*)$")) as $h
+      | ($h.t | sub("^\\{\\*\\}(?<x>.*)\\{\\*\\}$"; .x) | sub("^\\*(?<x>.*)\\*$"; .x)) as $t
+      | .cnt = [] | addline("")
+      | addline(col(P.head; (if ($h.l | tonumber) <= 2 then "▌ " else "▸ " end) + ($t | inline(P.head))))
+    elif ($l | test("^-{4,}$")) then addline(col(P.dim; rep("─"; 24)))
+    elif ($l | test("^bq\\.\\s")) then
+      .cnt = [] | addline(col(P.dim; "│ " + ($l | sub("^bq\\.\\s*"; "") | inline(P.dim))))
+    else
+      ([$l | capture("^\\s*(?<m>[*#-]+)\\s+(?<t>\\S.*)$")] | .[0]) as $li
+      | if $li == null then .cnt = [] | addline($l | inline(""))
+        else
+          ($li.m | length) as $d
+          | ($li.m | endswith("#")) as $num
+          | (if $num then
+               .cnt = (((.cnt + [range(0; $d - (.cnt | length)) | 0])[0:$d]) | .[$d - 1] += 1)
+             else .cnt = .cnt[0:($d - 1)] end)
+          | (if $num then "\(.cnt[$d - 1])." else (["•", "◦", "▪"][([$d - 1, 2] | min)]) end) as $label
+          | addline(sp(2 * $d) + col(P.link; $label) + " " + ($li.t | inline("")))
+        end
+    end;
+
+# no blank lines at the start and end, and never two in a row
+def tidy:
+  reduce .[] as $l ([]; if $l == "" and (length == 0 or .[-1] == "") then . else . + [$l] end)
+  | if length > 0 and .[-1] == "" then .[:-1] else . end;
+
+def render:
+  reduce (blocks)[] as $b ({cnt: [], out: []};
+    if $b.t == "code" then .cnt = [] | addline("    " + col(P.code; $b.s))
+    elif $b.t == "table" then .cnt = [] | .out += [$b | tbl_render]
+    else line($b.s) end)
+  | .out | tidy;
+
+# terminal rows a line takes (long lines wrap)
+def cost: vis | if . == 0 then 1 else ((. + $width - 1) / $width | floor) end;
+def rows: map(cost) | add // 0;
+
+# keep as many lines as fit into $n terminal rows, the last row is the "more lines" hint
+def clipRows($n; $hint):
+  if $n <= 0 or rows <= $n then .
+  else
+    . as $all
+    | reduce $all[] as $l ({o: [], r: 0, done: false};
+        if .done then .
+        elif .r + ($l | cost) <= ($n - 1) then .o += [$l] | .r += ($l | cost)
+        else .done = true end)
+    | (($all | length) - (.o | length)) as $m
+    | .o + [col(P.dim; "… \($m) more line" + (if $m == 1 then "" else "s" end) + " (\($hint))")]
+  end;
+def clipRows($n): clipRows($n; "ji view --full");
+
+EOF
+)
+
+JQ_VIEW=$(cat <<'EOF'
+.fields as $f
+| ($f.status.statusCategory.key // "") as $cat
+| (if $cat == "done" then P.ok elif $cat == "indeterminate" then P.warn else P.link end) as $sc
+| (if ($f.priority.name // "") | test("^(Highest|High|Blocker|Critical|Major)$"; "i") then P.err else "" end) as $pc
+| (($f.comment.comments // [])) as $cs
+| [ col(P.key; lnk($jira + "/browse/" + .key; .key)) + "  " + col(P.sum; $f.summary),
+    col(P.dim; "Type ") + ($f.issuetype.name // "-")
+      + col(P.dim; "   Status ") + col($sc; $f.status.name // "-")
+      + col(P.dim; "   Priority ") + col($pc; $f.priority.name // "-"),
+    col(P.dim; "Assignee ") + ($f.assignee.displayName // "-")
+      + col(P.dim; "   Reporter ") + ($f.reporter.displayName // "-"),
+    (if ($f.labels // []) | length > 0 then col(P.dim; "Labels ") + ($f.labels | join(", ")) else empty end),
+    col(P.dim; "Created ") + ($f.created | fmt) + col(P.dim; "   Updated ") + ($f.updated | fmt),
+    # planned version of an ARM ticket (the ticket itself, or the one linked to a COM ticket)
+    (if (.key | startswith("ARM-")) then
+       col(P.dim; "Planned ") + ($f[$plannedField] | vnames)
+     elif $arm != null then
+       ($arm.fields.status.statusCategory.key // "") as $ac
+       | col(P.dim; "ARM     ") + col(P.key; lnk($jira + "/browse/" + $arm.key; $arm.key))
+         + "  " + ($arm.fields.summary // ""),
+         col(P.dim; "        Status ")
+         + col(if $ac == "done" then P.ok elif $ac == "indeterminate" then P.warn else P.link end;
+               $arm.fields.status.name // "-")
+         + col(P.dim; "   Planned ") + ($arm.fields[$plannedField] | vnames)
+     else empty end),
+    "",
+    col(P.head; "Description") ] as $head
+| (($f.description // "") | render | if length == 0 then [col(P.dim; "(no description)")] else . end) as $desc
+| (if $showComment and ($cs | length) > 0 then
+     ($cs | last) as $c
+     | {chrome: ["",
+                 col(P.head; "Last comment" + (if ($cs | length) > 1 then " (\($cs | length) in total)" else "" end)),
+                 col(P.dim; "\($c.author.displayName) · \($c.created | fmt)")],
+        body: (($c.body // "") | render)}
+   else null end) as $cm
+# all output has to fit into $maxRows terminal rows (0 = no limit)
+| if $maxRows == 0 then
+    $head[], $desc[], (if $cm then $cm.chrome[], $cm.body[] else empty end)
+  else
+    ($head | rows) as $hr
+    | (if $cm then ($cm.chrome | rows) else 0 end) as $cr
+    | ([$maxRows - $hr - $cr, 5] | max) as $avail
+    | ($desc | rows) as $dr
+    | (if $cm then ($cm.body | rows) else 0 end) as $br
+    # the comment gets about 30%, or what the description leaves over
+    | ([$br, ([2, ($avail * 0.3 | floor)] | max)] | min) as $cb0
+    | (if $cm then ([2, (if $dr < ($avail - $cb0) then ([$br, $avail - $dr] | min) else $cb0 end)] | max) else 0 end) as $cb
+    | ([3, $avail - $cb] | max) as $db
+    | $head[], ($desc | clipRows($db))[],
+      (if $cm then $cm.chrome[], ($cm.body | clipRows($cb))[] else empty end)
+  end
+EOF
+)
+
+# terminal width and the number of rows output may use (0 = no limit), sets $width and $maxRows
+compute_limits() {
+  width=100; maxRows=0
+  if [ -t 1 ]; then
+    width=$(tput cols 2>/dev/null || echo 100)
+    # output must fit into the terminal: leave room for the next prompt
+    maxRows=$(( $(tput lines 2>/dev/null || echo 22) - 2 ))
+  fi
+  # JI_VIEW_LINES overrides the height (0 = no limit), no limit when not printing to a terminal
+  if [ -n "${JI_VIEW_LINES:-}" ]; then
+    [[ "$JI_VIEW_LINES" =~ ^[0-9]+$ ]] || die "JI_VIEW_LINES must be a number (0 = no limit)"
+    maxRows=$JI_VIEW_LINES
+  fi
+  [ "$maxRows" -eq 0 ] || [ "$maxRows" -ge 10 ] || maxRows=10
+}
+
+# print a text, through the pager if requested and printing to a terminal
+show_output() {
+  local text=$1 usePager=$2
+  if [ "$usePager" = 1 ] && [ -t 1 ]; then
+    # PAGER may contain arguments; less needs -R to show the colors
+    local -a pagerCmd
+    read -ra pagerCmd <<<"${PAGER:-less}"
+    LESS="${LESS:+$LESS }-RFX" "${pagerCmd[@]}" <<<"$text"
+  else
+    echo "$text"
+  fi
+}
+
+cmd_view() {
+  local full=0 pager=0 comment=0 a
+  for a in "$@"; do
+    case "$a" in
+      --full) full=1 ;;
+      --pager) pager=1 ;;
+      --comment) comment=1 ;;
+      *) die "unknown argument for view: $a" ;;
+    esac
+  done
+  local ticket json arm="" armJson=null width maxRows
+  local plannedField=${JI_PLANNED_FIELD:-customfield_15302}
+  compute_limits
+  # --full and --pager show everything, the pager takes care of the height
+  if [ "$full" = 1 ] || [ "$pager" = 1 ]; then maxRows=0; fi
+  ticket=$(current_ticket)
+  json=$(jira_api GET "issue/$ticket?fields=summary,description,status,issuetype,priority,assignee,reporter,labels,created,updated,comment,issuelinks,$plannedField")
+  # the ARM ticket of a COM ticket, with its status and planned version
+  arm=$(jq -r "$JQ_ARM" <<<"$json")
+  if [ -n "$arm" ] && [[ "$ticket" != ARM-* ]]; then
+    armJson=$(jira_api GET "issue/$arm?fields=summary,status,$plannedField") \
+      || { echo "ji: could not load $arm" >&2; armJson=null; }
+  fi
+  local out
+  out=$(jq -r --argjson color "$color" --arg reset $'\e[0m' --arg jira "$(jira_base)" \
+    --argjson width "$width" --argjson maxRows "$maxRows" --argjson showComment "$comment" \
+    --argjson arm "$armJson" --arg plannedField "$plannedField" \
+    "$JQ_LIB"$'\n'"$JQ_VIEW" <<<"$json")
+  show_output "$out" "$pager"
+}
+
+# --- ji comment --------------------------------------------------------------
+
+# list the comments of a ticket, newest last; as many of the newest as fit the terminal
+JQ_COMMENTS=$(cat <<'EOF'
+def chrome: col(P.head; .author.displayName // "?") + col(P.dim; " · \(.created | fmt)  #\(.id)");
+
+(.comments // []) as $all
+| ($all | length) as $total
+| (if $count > 0 then $all[-$count:] else $all end) as $pick
+| [$pick[] | {head: chrome, body: ((.body // "") | render)}] as $items
+| col(P.head; "Comments on \($ticket) (\($total))") as $title
+| def choose($avail):
+    reduce ($items | reverse)[] as $it ({sel: [], r: 0, done: false};
+      ($it.head | cost) as $hc
+      | ($it.body | rows) as $br
+      | ($hc + $br + 1) as $need
+      | if .done then .
+        elif ($maxRows > 0) | not then .sel = [$it] + .sel
+        elif (.sel | length) == 0 then
+          # the newest comment is always shown, shortened if it does not fit
+          (if $need > $avail then $it | .body |= clipRows([$avail - $hc - 1, 2] | max) else $it end) as $x
+          | .sel = [$x] | .r = ([$need, $avail] | min)
+        elif .r + $need <= $avail then .sel = [$it] + .sel | .r += $need
+        else .done = true end);
+  if $total == 0 then $title, col(P.dim; "(no comments)")
+  else
+    (choose($maxRows - 1)) as $c1
+    | (if ($c1.sel | length) < $total then choose($maxRows - 2) else $c1 end) as $c
+    | ($total - ($c.sel | length)) as $older
+    | $title,
+      (if $older > 0 then
+         col(P.dim; "… \($older) older comment" + (if $older == 1 then "" else "s" end)
+                    + (if $count == 0 then " (--full or --pager shows all)" else "" end))
+       else empty end),
+      ($c.sel | to_entries[] | (.value.head, .value.body[], (if .key < ($c.sel | length) - 1 then "" else empty end)))
+  end
+EOF
+)
+
+comment_list() {
+  local full=0 pager=0 count=0 a
+  while [ $# -gt 0 ]; do
+    a=$1
+    case "$a" in
+      --full) full=1 ;;
+      --pager) pager=1 ;;
+      -n)
+        [[ "${2:-}" =~ ^[0-9]+$ ]] || die "-n needs a number"
+        count=$2; shift ;;
+      *) die "unknown argument for comment: $a" ;;
+    esac
+    shift
+  done
+  local ticket json width maxRows out
+  compute_limits
+  if [ "$full" = 1 ] || [ "$pager" = 1 ]; then maxRows=0; fi
+  ticket=$(current_ticket)
+  json=$(jira_api GET "issue/$ticket/comment")
+  out=$(jq -r --argjson color "$color" --arg reset $'\e[0m' --arg jira "$(jira_base)" \
+    --argjson width "$width" --argjson maxRows "$maxRows" --argjson count "$count" \
+    --arg ticket "$ticket" "$JQ_LIB"$'\n'"$JQ_COMMENTS" <<<"$json")
+  show_output "$out" "$pager"
+}
+
+# ji comment add [-m text | text...]: the text comes from the arguments, stdin or your editor
+comment_add() {
+  local text="" words=() ticket body id
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -m|--message) [ $# -ge 2 ] || die "$1 needs a text"; text=$2; shift ;;
+      *) words+=("$1") ;;
+    esac
+    shift
+  done
+  if [ -z "$text" ] && [ ${#words[@]} -gt 0 ]; then text="${words[*]}"; fi
+  if [ -z "$text" ] && [ ! -t 0 ]; then
+    text=$(cat)
+  fi
+  if [ -z "$text" ] && [ -t 0 ]; then
+    local file editor
+    file=$(mktemp "${TMPDIR:-/tmp}/ji-comment.XXXXXX")
+    editor=${VISUAL:-${EDITOR:-vi}}
+    # shellcheck disable=SC2086 # the editor command may contain arguments
+    $editor "$file"
+    text=$(cat "$file")
+    rm -f "$file"
+  fi
+  # strip leading and trailing white space and blank lines
+  text=${text#"${text%%[![:space:]]*}"}
+  text=${text%"${text##*[![:space:]]}"}
+  [ -n "$text" ] || die "empty comment, nothing added"
+  ticket=$(current_ticket)
+  body=$(jira_api POST "issue/$ticket/comment" "$(jq -n -c --arg b "$text" '{body: $b}')")
+  id=$(jq -r '.id // empty' <<<"$body")
+  echo "ji: comment added to $ticket: $(jira_base)/browse/$ticket?focusedCommentId=$id"
+}
+
+cmd_comment() {
+  case "${1:-}" in
+    add) shift; comment_add "$@" ;;
+    ""|-*) comment_list "$@" ;;
+    *) die "unknown argument for comment: $1 (use: ji comment [add])" ;;
+  esac
+}
+
+# --- ji list -----------------------------------------------------------------
+
+# the sprint of a ticket as "id<TAB>name", nothing if it has none
+ticket_sprint() {
+  local out
+  if out=$(cache_get "sprint-$1"); then echo "$out"; return 0; fi
+  out=$(jira_api GET "rest/agile/1.0/issue/$1?fields=sprint" 2>/dev/null \
+        | jq -r '.fields.sprint // empty | "\(.id)\t\(.name)"') || out=""
+  if [ -n "$out" ]; then cache_put "sprint-$1" "$out"; echo "$out"; fi
+}
+
+# sprint given by id or exact name, as "jql value<TAB>name" (the value is the id or the quoted name)
+resolve_sprint() {
+  local what=$1
+  if [[ "$what" =~ ^[0-9]+$ ]]; then
+    jira_api GET "rest/agile/1.0/sprint/$what" | jq -r '"\(.id)\t\(.name)"' || die "sprint $what not found"
+  else
+    jq -rn --arg n "$what" '"\"" + ($n | gsub("\\\\"; "\\\\") | gsub("\""; "\\\"")) + "\"\t" + $n'
+  fi
+}
+
+# sets sprintJql and sprintName (declare them local in the caller): the sprint from -s or --bug,
+# else the sprint of the ticket, else ask
+pick_sprint() {
+  local sprintArg=$1 ticket=$2 sprint="" answer
+  if [ -n "$sprintArg" ]; then
+    sprint=$(resolve_sprint "$sprintArg")
+  elif [ -n "$ticket" ]; then
+    sprint=$(ticket_sprint "$ticket")
+  fi
+  if [ -z "$sprint" ]; then
+    [ -t 0 ] || die "no sprint found${ticket:+ for $ticket}, give one with -s (id or exact name)"
+    echo "ji: no sprint found${ticket:+ for $ticket}." >&2
+    read -r -p "ji: sprint (id or exact name): " answer || answer=""
+    [ -n "$answer" ] || die "no sprint given"
+    sprint=$(resolve_sprint "$answer")
+  fi
+  sprintJql=${sprint%%$'\t'*}
+  sprintName=${sprint#*$'\t'}
+}
+
+# the tickets of a sprint, grouped by status: key | assignee | swimlane | summary
+JQ_LIST=$(cat <<'EOF'
+def padr($n): . + sp([$n - length, 0] | max);
+def catRank: if . == "new" then 0 elif . == "done" then 2 else 1 end;
+
+.total as $total
+| ($laneFilter | ascii_downcase) as $lf
+| ($flow | split(",") | map(gsub("^\\s+|\\s+$"; "") | ascii_downcase) | map(select(. != ""))) as $fl
+| def flowIdx($n): [$fl | to_entries[] | select(.value == ($n | ascii_downcase)) | .key] | .[0];
+  (.issues
+   | map({key: .key,
+          summary: (.fields.summary // "" | gsub("^\\s+|\\s+$"; "")),
+          status: .fields.status.name,
+          cat: (.fields.status.statusCategory.key // ""),
+          assignee: .fields.assignee.displayName,
+          login: ((.fields.assignee.name // .fields.assignee.key // "") | ascii_downcase),
+          lane: ((.fields.labels // []) | join(", "))})) as $all
+| def names($v): $v | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""));
+  (names($statusDone) | map(ascii_downcase)) as $doneL
+| (names($statusMerge) | map(ascii_downcase)) as $mergeL
+| def hideDone: (.status | ascii_downcase) as $s | $doneL | index($s) != null;
+  def hideMerge: (.status | ascii_downcase) as $s | $mergeL | index($s) != null;
+  ($all | map(select(($showDone == 1 or (hideDone | not)) and ($showMerge == 1 or (hideMerge | not))))) as $open
+| ($all | map(select(hideDone and $showDone != 1)) | length) as $hiddenDone
+| ($all | map(select(hideMerge and $showMerge != 1 and (hideDone | not))) | length) as $hiddenMerge
+| ($open | map(select($lf == "" or (.lane | ascii_downcase | contains($lf))))) as $cards
+| ($cards | group_by(.status)
+   | map({name: .[0].status, cat: .[0].cat, items: .})
+   | sort_by([(flowIdx(.name) | if . == null then 1 else 0 end), (flowIdx(.name) // 0),
+              (.cat | catRank), (.name | ascii_downcase)])) as $groups
+| ($cards | map(.key | length) | max // 0) as $kw
+| (if $mine == 1 then 0 else ([($cards | map((.assignee // "unassigned") | length) | max // 0), 22] | min) end) as $aw
+| (if $mine == 1 then 0 else $aw + 2 end) as $awcol
+| ([($cards | map(if .lane == "" then 0 else (.lane | trunc(26) | length) + 2 end) | max // 0), 26] | min) as $lw0
+| ([[$lw0, $width - 2 - $kw - $awcol - 4 - 20] | min, 0] | max) as $lw
+| ([$width - 2 - $kw - $awcol - (if $lw > 0 then $lw + 2 else 0 end) - 2, 20] | max) as $sw
+| def cardline:
+    ((.assignee // "unassigned") | trunc($aw)) as $who
+    | (if .lane != "" then "[" + (.lane | trunc(26)) + "]" else "" end | trunc($lw)) as $lane
+    | "  " + lnk($jira + "/browse/" + .key; col(P.key; .key)) + sp($kw - (.key | length))
+      + (if $mine == 1 then ""
+         else "  " + col(if .assignee == null then P.err
+                         elif $me != "" and .login == $me then P.em
+                         else P.ok end; $who | padr($aw)) end)
+      + (if $lw > 0 then "  " + col(P.head; $lane | padr($lw)) else "" end)
+      + "  " + col(P.sum; .summary | trunc($sw));
+  (col(P.head; (if $mine == 1 then "Your tickets" else "Tickets" end) + " · \($sprint)")
+   + col(P.dim; "  \($cards | length) ticket" + (if ($cards | length) == 1 then "" else "s" end)
+        + (if $hiddenDone > 0 then ", \($hiddenDone) in \(names($statusDone) | join(" / ")) hidden (--done)" else "" end)
+        + (if $hiddenMerge > 0 then ", \($hiddenMerge) in \(names($statusMerge) | join(" / ")) hidden (--merge)" else "" end)
+        + (if $total > ($all | length) then ", only the first \($all | length) of \($total) loaded" else "" end))),
+  (if ($cards | length) == 0 then col(P.dim; "(no tickets)")
+   else ($groups[] | (col(P.grp; .name) + col(P.dim; " (\(.items | length))")), (.items[] | cardline)) end)
+EOF
+)
+
+DEFAULT_STATUS_DONE="Done,Closed,2nd Review"
+
+cmd_list() {
+  local showDone=0 showMerge=0 mine=0 allSprints=0 bug=0 pager=0 laneFilter="" sprintArg="" a
+  while [ $# -gt 0 ]; do
+    a=$1
+    case "$a" in
+      --me) mine=1 ;;
+      --mine) mine=1; allSprints=1 ;;
+      --bug) bug=1 ;;
+      --done) showDone=1 ;;
+      --merge) showMerge=1 ;;
+      --pager) pager=1 ;;
+      -l|--lane) [ $# -ge 2 ] || die "$a needs a swimlane name"; laneFilter=$2; shift ;;
+      -s|--sprint) [ $# -ge 2 ] || die "$a needs a sprint id or name"; sprintArg=$2; shift ;;
+      *) die "unknown argument for list: $a" ;;
+    esac
+    shift
+  done
+  if [ "$allSprints" = 1 ]; then
+    if [ "$bug" = 1 ] || [ -n "$sprintArg" ]; then die "--mine lists all sprints, it cannot be combined with -s or --bug"; fi
+  fi
+  if [ "$bug" = 1 ]; then
+    [ -z "$sprintArg" ] || die "use either -s or --bug"
+    [ -n "${JI_BUG_SPRINT:-}" ] || die "JI_BUG_SPRINT is not set (sprint id or exact name, e.g. \"INV I - Bug Prio\")"
+    sprintArg=$JI_BUG_SPRINT
+  fi
+
+  local ticket="" sprintJql sprintName jql json width maxRows out meLogin=""
+  local statusDone=${JI_STATUS_DONE-$DEFAULT_STATUS_DONE} statusMerge=${JI_STATUS_MERGE-To Merge}
+  if [ "$allSprints" = 1 ]; then
+    sprintName="all sprints"
+    jql="assignee = currentUser()"
+    if [ "$showDone" != 1 ] && [ -n "$statusDone" ]; then
+      jql+=" AND status not in ($(jq -rn --arg v "$statusDone" '$v | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != "")) | map(tojson) | join(", ")'))"
+    fi
+  else
+    if [ -z "$sprintArg" ]; then ticket=$(optional_ticket); fi
+    pick_sprint "$sprintArg" "$ticket"
+    jql="sprint = $sprintJql"
+    if [ "$mine" = 1 ]; then jql+=" AND assignee = currentUser()"; fi
+  fi
+  jql+=" ORDER BY priority DESC, Rank ASC"
+  compute_limits
+  json=$(jira_api POST search "$(jq -n -c --arg jql "$jql" \
+    '{jql: $jql, maxResults: 500, fields: ["summary", "status", "assignee", "labels"]}')")
+  # who you are, to show your own tickets in another color (optional)
+  if [ "$mine" != 1 ]; then
+    meLogin=$(me_json 2>/dev/null | jq -r '.name // .key // empty | ascii_downcase' 2>/dev/null || true)
+  fi
+  out=$(jq -r --argjson color "$color" --arg reset $'\e[0m' --arg jira "$(jira_base)" --arg me "$meLogin" \
+    --argjson width "$width" --argjson showDone "$showDone" --argjson showMerge "$showMerge" --argjson mine "$mine" \
+    --arg laneFilter "$laneFilter" --arg flow "${JI_STATUS_FLOW:-}" --arg sprint "$sprintName" \
+    --arg statusDone "$statusDone" --arg statusMerge "$statusMerge" \
+    "$JQ_LIB"$'\n'"$JQ_LIST" <<<"$json")
+  show_output "$out" "$pager"
+}
+
+# --- ji status ---------------------------------------------------------------
+
+# the transitions of a ticket, one per target status:
+# transition id, transition name, target status id, target status name (tab separated)
+status_targets() {
+  jira_api GET "issue/$1/transitions" | jq -r '
+    reduce .transitions[] as $t ([]; if any(.[]; .to.id == $t.to.id) then . else . + [$t] end)
+    | .[] | "\(.id)\t\(.name)\t\(.to.id)\t\(.to.name)"'
+}
+
+# the next step: the target statuses (from $2) that come first after the current status $1 in
+# $JI_STATUS_FLOW. First line: ok, last (no later status is possible), offboard (current status
+# is not in the flow) or noflow (JI_STATUS_FLOW is not set).
+status_next() {
+  [ -n "${JI_STATUS_FLOW:-}" ] || { echo noflow; return 0; }
+  jq -rn --arg cur "$1" --arg flow "$JI_STATUS_FLOW" --arg targets "$2" '
+    ($flow | split(",") | map(gsub("^\\s+|\\s+$"; "") | ascii_downcase) | map(select(. != ""))) as $f
+    | def idx($n): [$f | to_entries[] | select(.value == ($n | ascii_downcase)) | .key] | .[0];
+      ($targets | split("\n") | map(select(. != "") | split("\t"))) as $t
+    | idx($cur) as $ci
+    | if $ci == null then "offboard"
+      else
+        ($t | map({x: ., i: idx(.[3])}) | map(select(.i != null and .i > $ci))) as $fw
+        | if ($fw | length) == 0 then "last"
+          else ($fw | map(.i) | min) as $m
+            | "ok", ($fw[] | select(.i == $m) | .x | join("\t"))
+          end
+      end'
+}
+
+# choose one of the lines (transition id, ..., status name) by number, prints the chosen line
+status_choose() {
+  local lines=$1 n i answer
+  [ -t 0 ] || return 1
+  n=$(wc -l <<<"$lines")
+  i=1
+  while IFS=$'\t' read -r _ _ _ name; do
+    echo "  $i  $name" >&2
+    i=$((i + 1))
+  done <<<"$lines"
+  read -r -p "ji: number: " answer || return 1
+  [[ "$answer" =~ ^[0-9]+$ ]] && [ "$answer" -ge 1 ] && [ "$answer" -le "$n" ] || return 1
+  sed -n "${answer}p" <<<"$lines"
+}
+
+# status_move TICKET FROM LINE - run the transition of LINE
+status_move() {
+  local ticket=$1 from=$2 line=$3 id name
+  id=${line%%$'\t'*}
+  name=$(cut -f4 <<<"$line")
+  jira_api POST "issue/$ticket/transitions" "$(jq -n -c --arg id "$id" '{transition: {id: $id}}')" >/dev/null \
+    || die "could not move $ticket to $name (jira may require more fields, change it in the browser)"
+  echo "ji: $ticket: $from → $name"
+}
+
+cmd_status() {
+  local sub=${1:-}
+  [ $# -eq 0 ] || shift
+  case "$sub" in
+    ""|next|set|targets) ;;
+    *) die "unknown argument for status: $sub (use: ji status [next|set <status>])" ;;
+  esac
+  [ "$sub" = set ] || [ $# -eq 0 ] || die "unexpected argument for status: $1"
+
+  local ticket json curName cat targets
+  ticket=$(current_ticket)
+  json=$(jira_api GET "issue/$ticket?fields=status")
+  curName=$(jq -r '.fields.status.name' <<<"$json")
+  cat=$(jq -r '.fields.status.statusCategory.key // ""' <<<"$json")
+  targets=$(status_targets "$ticket")
+
+  case "$sub" in
+    targets) # one status name per line, for the completion
+      [ -z "$targets" ] || cut -f4 <<<"$targets" ;;
+
+    "")
+      local c="" r="" names others nextNames="" state
+      if [ "$color" = 1 ]; then
+        r=$'\e[0m'
+        case "$cat" in done) c=$'\e[32m' ;; indeterminate) c=$'\e[33m' ;; *) c=$'\e[34m' ;; esac
+      fi
+      echo "${ticket}  ${c}${curName}${r}"
+      if [ -n "$targets" ]; then
+        state=$(status_next "$curName" "$targets" 2>/dev/null || true)
+        if [ "$(head -n1 <<<"$state")" = ok ]; then
+          nextNames=$(tail -n +2 <<<"$state" | cut -f4 | paste -sd'|' - | sed 's/|/ | /g')
+          others=$(printf '%s\n' "$targets" | awk -F'\t' -v skip="$(tail -n +2 <<<"$state" | cut -f3 | paste -sd',' -)" \
+            'BEGIN { n = split(skip, a, ","); for (i = 1; i <= n; i++) s[a[i]] = 1 } !($3 in s) { print $4 }' \
+            | paste -sd',' - | sed 's/,/, /g')
+          echo "  next: $nextNames"
+          if [ -n "$others" ]; then echo "  other: $others"; fi
+        else
+          names=$(cut -f4 <<<"$targets" | paste -sd',' - | sed 's/,/, /g')
+          echo "  can move to: $names"
+        fi
+      fi ;;
+
+    next)
+      [ -n "$targets" ] || die "$ticket ($curName) has no transitions"
+      local state first cands count pick
+      state=$(status_next "$curName" "$targets")
+      first=$(head -n1 <<<"$state")
+      case "$first" in
+        noflow) die "JI_STATUS_FLOW is not set (e.g. \"Open,In Progress,Code Review,Done\"), use: ji status set <status>" ;;
+        offboard) die "$curName is not in JI_STATUS_FLOW, use: ji status set <status>" ;;
+        last) die "no later status of JI_STATUS_FLOW is possible for $ticket ($curName), use: ji status set <status>" ;;
+      esac
+      cands=$(tail -n +2 <<<"$state")
+      count=$(wc -l <<<"$cands")
+      if [ "$count" -eq 1 ]; then
+        pick=$cands
+      else
+        echo "ji: several next statuses for $ticket ($curName):" >&2
+        pick=$(status_choose "$cands") \
+          || die "several next statuses ($(cut -f4 <<<"$cands" | paste -sd',' - | sed 's/,/, /g')), use: ji status set <status>"
+      fi
+      status_move "$ticket" "$curName" "$pick" ;;
+
+    set)
+      [ -n "$targets" ] || die "$ticket ($curName) has no transitions"
+      local want="$*" valid found n pick
+      valid=$(cut -f4 <<<"$targets" | paste -sd',' - | sed 's/,/, /g')
+      if [ -z "$want" ]; then
+        if [ -t 0 ]; then echo "ji: $ticket is in $curName, valid statuses:" >&2; fi
+        pick=$(status_choose "$targets") || die "no status given. Valid statuses: $valid"
+      else
+        found=$(awk -F'\t' -v q="${want,,}" 'tolower($4) == q || tolower($2) == q { print }' <<<"$targets")
+        if [ -z "$found" ]; then
+          found=$(awk -F'\t' -v q="${want,,}" 'index(tolower($4), q) || index(tolower($2), q) { print }' <<<"$targets")
+        fi
+        n=$(grep -c . <<<"$found" || true)
+        [ "$n" -ge 1 ] || die "\"$want\" is not a valid status of $ticket ($curName). Valid statuses: $valid"
+        [ "$n" -eq 1 ] || die "\"$want\" is ambiguous: $(cut -f4 <<<"$found" | paste -sd',' - | sed 's/,/, /g')"
+        pick=$found
+      fi
+      status_move "$ticket" "$curName" "$pick" ;;
+  esac
+}
+
+# --- ji start / ji assign ----------------------------------------------------
+
+cmd_start() {
+  [ $# -eq 0 ] || die "unexpected argument for start: $1"
+  start_work "$(current_ticket)"
+}
+
+# users matching a name (user search): login<TAB>display name, an exact match wins
+resolve_user() {
+  local q=$1 res
+  res=$(jira_api GET "user/search?username=$(jq -rn --arg q "$q" '$q | @uri')&maxResults=20") || return 1
+  jq -r --arg q "${q,,}" '
+    map(select(.active != false)) as $all
+    | ($all | map(select(((.name // "") | ascii_downcase) == $q
+                         or ((.displayName // "") | ascii_downcase) == $q
+                         or ((.emailAddress // "") | ascii_downcase) == $q))) as $exact
+    | (if ($exact | length) > 0 then $exact else $all end)
+    | .[] | "\(.name)\t\(.displayName)"' <<<"$res"
+}
+
+cmd_assign() {
+  [ $# -le 1 ] || die "usage: ji assign [me|none|user] [-i ticket]"
+  local who=${1:-me} ticket me login="" name="" found n
+  ticket=$(current_ticket)
+  case "${who,,}" in
+    me)
+      me=$(me_json fresh) || die "could not find out who you are"
+      login=$(jq -r '.name // .key // empty' <<<"$me")
+      name=$(jq -r '.displayName // empty' <<<"$me")
+      [ -n "$login" ] || die "could not find out who you are" ;;
+    none|unassigned|-) ;;
+    *)
+      found=$(resolve_user "$who")
+      n=$(grep -c . <<<"$found" || true)
+      [ "$n" -ge 1 ] || die "no user found for \"$who\""
+      if [ "$n" -gt 1 ]; then
+        die "\"$who\" is ambiguous: $(awk -F'\t' '{ printf "%s%s (%s)", sep, $2, $1; sep = ", " }' <<<"$found") - use the user name"
+      fi
+      login=${found%%$'\t'*}
+      name=${found#*$'\t'} ;;
+  esac
+  jira_api PUT "issue/$ticket/assignee" \
+    "$(jq -n -c --arg n "$login" 'if $n == "" then {name: null} else {name: $n} end')" >/dev/null
+  if [ -n "$login" ]; then echo "ji: assigned $ticket to ${name:-$login}"; else echo "ji: $ticket is now unassigned"; fi
+}
+
+# --- ji work -----------------------------------------------------------------
+
+# ji work list [--week]: your worklogs, grouped by day
+JQ_WORKLIST=$(cat <<'EOF'
+def padr($n): . + sp([$n - length, 0] | max);
+def hm: (. / 60 | floor) as $m
+  | if $m < 60 then "\($m)m"
+    else "\($m / 60 | floor)h" + (if $m % 60 > 0 then " \($m % 60)m" else "" end) end;
+
+($issues | map({(.key): (.fields.summary // "" | gsub("^\\s+|\\s+$"; ""))}) | add // {}) as $sum
+| [.[] | .key as $k | (.worklogs // [])[]
+   | select(((.author.name // .author.key // "") | ascii_downcase) == $me and (.started[0:10] >= $from))
+   | {date: .started[0:10], key: $k, secs: .timeSpentSeconds}] as $w
+| ($w | map(.key | length) | max // 0) as $kw
+| ($w | group_by(.date)) as $days
+| (col(P.head; "Worklogs " + (if $week == 1 then "since \($from)" else "today (\($from))" end))),
+  (if ($w | length) == 0 then col(P.dim; "(none)")
+   else
+     ($days[]
+      | col(P.head; ((.[0].date + "T00:00:00Z") | fromdate | strftime("%a %Y-%m-%d")))
+        + col(P.dim; "  " + ([.[].secs] | add | hm)),
+        (group_by(.key)[]
+         | {key: .[0].key, secs: ([.[].secs] | add)}
+         | "  " + lnk($jira + "/browse/" + .key; col(P.key; .key)) + sp($kw - (.key | length))
+           + "  " + col(P.ok; (.secs | hm) | padr(7))
+           + "  " + col(P.sum; ($sum[.key] // "") | trunc([$width - 2 - $kw - 9 - 2, 20] | max)))),
+     (if ($days | length) > 1
+      then col(P.head; "Total") + col(P.dim; "  " + ($w | map(.secs) | add | hm)) else empty end)
+   end)
+EOF
+)
+
+work_list() {
+  local week=0 a
+  for a in "$@"; do
+    case "$a" in
+      --week) week=1 ;;
+      *) die "unknown argument for work list: $a (use: ji work list [--week])" ;;
+    esac
+  done
+  local from jql json me logs key width maxRows
+  from=$(date +%F)
+  if [ "$week" = 1 ]; then from=$(date -d "-$(( $(date +%u) - 1 )) days" +%F); fi
+  jql="worklogAuthor = currentUser() AND worklogDate >= \"$from\""
+  if [ -n "$issue" ]; then jql+=" AND key = $issue"; fi
+  json=$(jira_api POST search "$(jq -n -c --arg jql "$jql" '{jql: $jql, maxResults: 100, fields: ["summary"]}')")
+  me=$(me_json | jq -r '.name // .key // empty | ascii_downcase')
+  [ -n "$me" ] || die "could not find out who you are"
+  logs=$(while read -r key; do
+           jira_api GET "issue/$key/worklog" | jq -c --arg k "$key" '{key: $k, worklogs: .worklogs}'
+         done < <(jq -r '.issues[].key' <<<"$json") | jq -s '.')
+  compute_limits
+  jq -r --argjson color "$color" --arg reset $'\e[0m' --arg jira "$(jira_base)" \
+    --argjson width "$width" --argjson issues "$(jq -c '.issues' <<<"$json")" \
+    --arg me "$me" --arg from "$from" --argjson week "$week" \
+    "$JQ_LIB"$'\n'"$JQ_WORKLIST" <<<"$logs"
+}
+
+cmd_work() {
+  if [ "${1:-}" = list ]; then shift; work_list "$@"; return; fi
+  [ $# -le 1 ] || die "usage: ji work [time] [-i ticket]  or  ji work list [--week]"
+  local workTime=${1:-1h} ticket
+  ticket=$(current_ticket)
+  jira_api POST "issue/$ticket/worklog" "$(jq -n -c --arg t "$workTime" '{timeSpent: $t}')" >/dev/null
+  echo "ji: logged $workTime on $ticket"
+}
+
+# --- ji link -----------------------------------------------------------------
+
+DEV_URL_PART="-inv.vcw01.lp.pps.stargate.ipoque"
+
+linkAdded=0
+add_remote_link() {
+  local ticket=$1 url=$2 title=$3
+  jira_api POST "issue/$ticket/remotelink" \
+    "$(jq -n -c --arg u "$url" --arg t "$title" '{object: {url: $u, title: $t}}')" >/dev/null
+  echo "ji: linked $title: $url"
+  linkAdded=1
+}
+
+# a ticket that gets a link is being worked on: move it from Open, Preparing or Ready to
+# "In Progress" (later statuses are left alone) and assign it to you if nobody is.
+# Problems only warn, the link is already added.
+start_work() {
+  local ticket=$1 json status assignee line me login name
+  json=$(jira_api GET "issue/$ticket?fields=status,assignee") \
+    || { echo "ji: could not read status and assignee of $ticket" >&2; return 0; }
+  status=$(jq -r '.fields.status.name // ""' <<<"$json")
+  assignee=$(jq -r '.fields.assignee.displayName // ""' <<<"$json")
+
+  if [ "${status,,}" = "in progress" ]; then
+    echo "ji: $ticket is already In Progress"
+  elif [[ "${status,,}" != open && "${status,,}" != preparing && "${status,,}" != ready ]]; then
+    # a later status (code review, testing, ...) must not be set back
+    echo "ji: $ticket is in $status, status unchanged"
+  else
+    line=$(status_targets "$ticket" | awk -F'\t' 'tolower($4) == "in progress" { print; exit }')
+    if [ -n "$line" ]; then
+      ( status_move "$ticket" "$status" "$line" ) || true
+    else
+      echo "ji: cannot move $ticket from $status to In Progress (jira has no such transition)" >&2
+    fi
+  fi
+
+  if [ -n "$assignee" ]; then
+    echo "ji: $ticket is assigned to $assignee"
+  else
+    me=$(me_json fresh) || me=""
+    login=$(jq -r '.name // .key // empty' <<<"${me:-null}")
+    if [ -z "$login" ]; then
+      echo "ji: could not find out who you are, $ticket stays unassigned" >&2
+    elif jira_api PUT "issue/$ticket/assignee" "$(jq -n -c --arg n "$login" '{name: $n}')" >/dev/null; then
+      name=$(jq -r '.displayName // empty' <<<"$me")
+      echo "ji: assigned $ticket to ${name:-$login}"
+    else
+      echo "ji: could not assign $ticket to you" >&2
+    fi
+  fi
+}
+
+# input: [remote links, issue with issuelinks]; sorted ARM tickets, COM tickets, others, then remote links
+JQ_LINKS=$(cat <<'EOF'
+def col($c; $s): if $color == 1 then $c + $s + $reset else $s end;
+def lnk($url; $text):
+  if $color == 1 then "\u001b]8;;" + $url + "\u001b\\" + $text + "\u001b]8;;\u001b\\" else $text end;
+def rank: if startswith("ARM-") then 0 elif startswith("COM-") then 1 else 2 end;
+def title: .object.title // "";
+def ci: title | test("^Issue - CI");
+def page: title | test("^Page");
+def mr: .object.url // "" | test("/merge_requests/");
+# the same merge request shows up as .../-/merge_requests/1, .../merge_requests/1/ and so on
+def norm: sub("/$"; "") | sub("/-/"; "/");
+# among duplicates prefer the descriptive title ("Merge request - ...") over our own "MR repo"
+def pri: if title | test("^MR ") then 1 else 0 end;
+# remove duplicate urls, keep the order of first appearance
+def dedupe:
+  reduce .[] as $r ([];
+    ($r.object.url | norm) as $n
+    | (map(.object.url | norm) | index($n)) as $i
+    | if $i == null then . + [$r]
+      elif ($r | pri) < (.[$i] | pri) then .[$i] = $r
+      else . end);
+
+.[0] as $remote
+| (.[1].fields.issuelinks // []) as $il
+| [ $il[]
+    | (.outwardIssue // .inwardIssue) as $o
+    | (if .outwardIssue then .type.outward else .type.inward end) as $rel
+    | {rank: ($o.key | rank), key: $o.key,
+       line: ("  " + col($dim; $rel) + " "
+              + col(if ($o.key | rank) == 0 then $bold + $link else $link end;
+                    lnk($base + "/browse/" + $o.key; $o.key))
+              + " " + col($ttl; $o.fields.summary // ""))} ] as $allIssues
+| ($allIssues | unique_by([.rank, .key, .line]) | map(.line)) as $issues
+| ($remote | map(select((ci or page) | not))) as $visible
+| ($visible | dedupe) as $unique
+# only the newest $maxMr merge request links (ids grow with creation time), then oldest first
+| ($unique | map(select(mr)) | sort_by(-(.id | tonumber)) | .[0:$maxMr] | map(.id)) as $keepIds
+| ($unique | map(select((mr | not) or (.id as $i | $keepIds | index($i) != null)))
+          | sort_by(.id | tonumber)) as $limited
+| ($limited | map("  " + col($ttl; title) + ": " + col($link; lnk(.object.url; .object.url)))) as $remotes
+| ($remote | map(select(ci)) | length) as $ciHidden
+| ((($allIssues | length) - ($issues | length)) + (($visible | length) - ($unique | length))) as $dupHidden
+| (($unique | length) - ($limited | length)) as $oldHidden
+| [ (if $ciHidden > 0 then "\($ciHidden) CI failure" else empty end),
+    (if $dupHidden > 0 then "\($dupHidden) duplicate" else empty end),
+    (if $oldHidden > 0 then "\($oldHidden) older merge request" else empty end) ] as $notes
+| $issues[], $remotes[],
+  (if ($issues + $remotes | length) == 0 then "  (none)" else empty end),
+  (if ($notes | length) > 0 then col($dim; "  (hidden: " + ($notes | join(", ")) + ")") else empty end)
+EOF
+)
+
+# print all links (issue links and remote links) of a ticket
+print_links() {
+  local ticket=$1 remote issues base maxMr=${JI_MAX_MRS:-5}
+  [[ "$maxMr" =~ ^[0-9]+$ ]] || die "JI_MAX_MRS must be a number"
+  base=$(jira_base)
+  remote=$(jira_api GET "issue/$ticket/remotelink")
+  issues=$(jira_api GET "issue/$ticket?fields=issuelinks")
+  echo "Links of $ticket:"
+  if [ "$color" = 1 ]; then
+    printf '%s\n%s\n' "$remote" "$issues" | jq -r -s --argjson color 1 --arg base "$base" --argjson maxMr "$maxMr" \
+      --arg bold $'\e[1m' --arg dim $'\e[2m' --arg reset $'\e[0m' \
+      --arg ttl $'\e[33m' --arg link $'\e[36m' "$JQ_LINKS"
+  else
+    printf '%s\n%s\n' "$remote" "$issues" | jq -r -s --argjson color 0 --arg base "$base" --argjson maxMr "$maxMr" \
+      --arg bold "" --arg dim "" --arg reset "" --arg ttl "" --arg link "" "$JQ_LINKS"
+  fi
+}
+
+cmd_link() {
+  local add=0 ticket
+  case "${1:-}" in
+    "") ;;
+    add) add=1 ;;
+    *) die "unknown argument for link: $1 (use: ji link [add])" ;;
+  esac
+  [ $# -le 1 ] || die "unexpected argument for link: $2"
+  ticket=$(current_ticket)
+
+  # without "add" nothing is changed, the links are only listed
+  if [ "$add" = 1 ]; then
+    add_links "$ticket"
+    echo
+  fi
+  print_links "$ticket"
+}
+
+# add the MR of the current branch and (after asking) the dev space to the ticket
+add_links() {
+  local ticket=$1 remote mr mrUrl repo ctx answer
+  # a failing lookup must stop here, otherwise duplicates would be added
+  remote=$(jira_api GET "issue/$ticket/remotelink")
+
+  # merge request of the current branch: added when missing
+  if mr=$(glab mr view --output json 2>/dev/null); then
+    mrUrl=$(jq -r '.web_url' <<<"$mr")
+    if jq -e --arg u "$mrUrl" \
+         'def norm: sub("/$"; "") | sub("/-/"; "/"); ($u | norm) as $n | any(.[]; (.object.url // "" | norm) == $n)' \
+         <<<"$remote" >/dev/null; then
+      echo "ji: MR already linked: $mrUrl"
+    else
+      repo=$(basename "$(git rev-parse --show-toplevel)")
+      add_remote_link "$ticket" "$mrUrl" "MR $repo"
+    fi
+  else
+    echo "ji: no merge request found for the current branch, skipping MR link" >&2
+  fi
+
+  # dev space of the current kubectx: only offered when the ticket has none
+  if jq -e --arg p "$DEV_URL_PART" \
+       'any(.[]; (.object.title // "" | startswith("devSpace")) or (.object.url // "" | contains($p)))' \
+       <<<"$remote" >/dev/null; then
+    echo "ji: dev space already linked, keeping it"
+  elif [ -t 0 ]; then
+    ctx=$(kubectx -c)
+    read -r -p "ji: no dev space linked to $ticket. Add devSpace $ctx? [y/N] " answer || answer=n
+    case "$answer" in
+      y|Y|yes|YES)
+        add_remote_link "$ticket" "https://${ctx}${DEV_URL_PART}/#/investigation" "devSpace $ctx" ;;
+    esac
+  fi
+
+  # only when a link was added now
+  if [ "$linkAdded" = 1 ]; then start_work "$ticket"; fi
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+
+# -i/--issue TICKET can be given anywhere after the command, the rest goes to the command
+issue=""; rest=(); wantHelp=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help)  wantHelp=1 ;;
+    -i|--issue) [ $# -ge 2 ] || die "$1 needs a ticket, e.g. $1 COM-1234"; issue=$2; shift ;;
+    --issue=*)  issue=${1#--issue=} ;;
+    *)          rest+=("$1") ;;
+  esac
+  shift
+done
+issue=${issue^^}
+[ -z "$issue" ] || [[ "$issue" =~ ^[A-Z][A-Z0-9]*-[0-9]+$ ]] || die "invalid ticket: $issue (expected e.g. COM-1234)"
+
+if [ "$wantHelp" = 1 ]; then
+  case "$cmd" in
+    ""|-h|--help) usage ;;
+    *) help_for "$cmd" ;;
+  esac
+  exit 0
+fi
+
+case "$cmd" in
+  open) cmd_open "${rest[@]}" ;;
+  view) cmd_view "${rest[@]}" ;;
+  work) cmd_work "${rest[@]}" ;;
+  status) cmd_status "${rest[@]}" ;;
+  list) cmd_list "${rest[@]}" ;;
+  start) cmd_start "${rest[@]}" ;;
+  assign) cmd_assign "${rest[@]}" ;;
+  link) cmd_link "${rest[@]}" ;;
+  comment) cmd_comment "${rest[@]}" ;;
+  -h|--help) usage ;;
+  help) help_for "${rest[0]:-}" ;;
+  "") usage >&2; exit 1 ;;
+  *) echo "ji: unknown command: $cmd" >&2; usage >&2; exit 1 ;;
+esac
