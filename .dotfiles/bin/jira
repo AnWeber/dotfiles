@@ -1,38 +1,38 @@
 #!/usr/bin/env bash
-# ji - small helpers around jira and the jira ticket of the current branch
+# jira - small helpers around jira and the jira ticket of the current branch
 #
-# Usage: ji open [--arm] [-i ticket]   open the ticket in the browser
+# Usage: jira open [--arm] [-i ticket]   open the ticket in the browser
 #                                      --arm opens the ARM ticket linked to the (COM) ticket
-#        ji view [--comment] [--full|--pager] [-i ticket]
+#        jira view [--comment] [--full|--pager] [-i ticket]
 #                                      show the ticket in the terminal, cut to the terminal
 #                                      height (--full shows everything, --pager uses a pager),
 #                                      --comment adds the last comment
-#        ji comment [-n N] [--full|--pager] [-i ticket]
+#        jira comment [-n N] [--full|--pager] [-i ticket]
 #                                      list the comments of the ticket
-#        ji comment add [-m text] [-i ticket]
+#        jira comment add [-m text] [-i ticket]
 #                                      add a comment (text from -m, the arguments, stdin or $EDITOR)
-#        ji list [--me|--mine] [--bug] [-s sprint] [--filter f|--prod] [--done] [--merge] [-l lane] [--pager|-b]
+#        jira list [--me|--mine] [--bug] [-s sprint] [--filter f|--prod] [--done] [--merge] [-l lane] [--pager|-b]
 #                                      the tickets of the current sprint (or of a jira filter),
 #                                      grouped by status
-#        ji status [-i ticket]         show the status of the ticket and where it can go
-#        ji status next [-i ticket]    move the ticket one step forward (JI_STATUS_FLOW)
-#        ji status set <status> [-i ticket]
+#        jira status [-i ticket]         show the status of the ticket and where it can go
+#        jira status next [-i ticket]    move the ticket one step forward (JI_STATUS_FLOW)
+#        jira status set <status> [-i ticket]
 #                                      move the ticket to a valid status
-#        ji start [-i ticket]          Open/Preparing/Ready -> In Progress, assign to you if nobody is
-#        ji assign [me|none|user] [-i ticket]
+#        jira start [-i ticket]          Open/Preparing/Ready -> In Progress, assign to you if nobody is
+#        jira assign [me|none|user] [-i ticket]
 #                                      assign the ticket (default: to you)
-#        ji work [time] [-i ticket]    add a worklog to the ticket (default 1h, e.g. 30m, 0.5h, 2h)
-#        ji work list [--week]         your worklogs of today (or since monday) with the time per day
-#        ji link [-i ticket]           list all links of the ticket
-#        ji link add [-i ticket]       first link the gitlab MR of the current branch and the
+#        jira work [time] [-i ticket]    add a worklog to the ticket (default 1h, e.g. 30m, 0.5h, 2h)
+#        jira work list [--week]         your worklogs of today (or since monday) with the time per day
+#        jira link [-i ticket]           list all links of the ticket
+#        jira link add [-i ticket]       first link the gitlab MR of the current branch and the
 #                                      current kubectx dev space to the ticket, then list links
-#        ji completion zsh             print zsh completion (source <(ji completion zsh))
-#        ji help [command]             same as ji <command> --help
+#        jira completion zsh             print zsh completion (source <(jira completion zsh))
+#        jira help [command]             same as jira <command> --help
 #   -i, --issue TICKET   ticket to use, e.g. COM-1234 (default: ticket of the current branch,
 #                        found with git jira)
-#   -h, --help           show help, also per command: ji view --help
+#   -h, --help           show help, also per command: jira view --help
 #
-# "ji link" never changes the ticket, only "ji link add" does. It adds the MR link if it
+# "jira link" never changes the ticket, only "jira link add" does. It adds the MR link if it
 # is missing. If it added a link, it also moves the ticket from Open, Preparing or Ready to
 # "In Progress" (later statuses are left alone) and assigns it to you (if nobody is assigned).
 # A dev space link is only offered (y/N question) if the ticket has none yet; an existing
@@ -46,18 +46,18 @@
 #      JIRA_API_TOKEN  api token
 #      JIRA_AUTH_TYPE  bearer or basic (default basic)
 #      JIRA_LOGIN      user name, only needed for basic auth
-#      JI_MAX_MRS      number of merge request links "ji link" lists (default 5)
+#      JI_MAX_MRS      number of merge request links "jira link" lists (default 5)
 #      JI_STATUS_FLOW  statuses in their order, e.g. "Open,Preparing,Ready,In Progress,Code Review,
-#                      Testing,Ready For Merge,Done": the order of the groups in "ji list" and
-#                      the steps of "ji status next"
-#      JI_STATUS_DONE  statuses "ji list" hides until --done (comma separated, default
+#                      Testing,Ready For Merge,Done": the order of the groups in "jira list" and
+#                      the steps of "jira status next"
+#      JI_STATUS_DONE  statuses "jira list" hides until --done (comma separated, default
 #                      "Done,Closed,2nd Review", empty = hide none)
-#      JI_STATUS_MERGE statuses "ji list" hides until --merge (default "To Merge", empty = none)
-#      JI_LIST_FILTER_PROD  jira filter (id or exact name) "ji list --prod" shows
-#      JI_BUG_SPRINT   sprint (id or exact name) "ji list --bug" shows, e.g. "INV I - Bug Prio"
-#      JI_CACHE_TTL    seconds sprint lookups and "who am I" are cached in ~/.cache/ji (default 60,
+#      JI_STATUS_MERGE statuses "jira list" hides until --merge (default "To Merge", empty = none)
+#      JI_LIST_FILTER_PROD  jira filter (id or exact name) "jira list --prod" shows
+#      JI_BUG_SPRINT   sprint (id or exact name) "jira list --bug" shows, e.g. "INV I - Bug Prio"
+#      JI_CACHE_TTL    seconds sprint lookups and "who am I" are cached in ~/.cache/jira (default 60,
 #                      0 = no cache)
-#      JI_VIEW_LINES   max terminal rows "ji view" prints (default: terminal height - 2,
+#      JI_VIEW_LINES   max terminal rows "jira view" prints (default: terminal height - 2,
 #                      0 = no limit; no limit when output is not a terminal)
 #      JI_PLANNED_FIELD  jira field with the planned version of an ARM ticket
 #                        (default customfield_15302 = "Planned Version")
@@ -66,14 +66,14 @@
 set -eo pipefail
 
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
-die() { echo "ji: $*" >&2; exit 1; }
+die() { echo "jira: $*" >&2; exit 1; }
 
-# help of one command (ji <command> --help, ji help <command>), the overview if none is given
+# help of one command (jira <command> --help, jira help <command>), the overview if none is given
 help_for() {
   case "${1:-}" in
     "") usage ;;
     open) cat <<'EOF'
-Usage: ji open [--arm] [-i ticket]
+Usage: jira open [--arm] [-i ticket]
 
 Open a ticket in the browser.
 
@@ -84,19 +84,19 @@ Options:
   -h, --help       show this help
 
 Examples:
-  ji open                     ticket of the current branch
-  ji open --arm -i COM-1234   ARM ticket of COM-1234
+  jira open                     ticket of the current branch
+  jira open --arm -i COM-1234   ARM ticket of COM-1234
 EOF
     ;;
     view) cat <<'EOF'
-Usage: ji view [--comment] [--full] [--pager] [-i ticket]
+Usage: jira view [--comment] [--full] [--pager] [-i ticket]
 
 Show a ticket in the terminal: summary, status, people, dates, the linked ARM
 ticket with its status and planned version, and the description.
 Jira wiki markup (headings, lists, tables, code, links, ...) is rendered with colors.
 
 The output is cut so that it fits into the terminal. A hint shows how many lines
-are missing. Use "ji comment" to read all comments.
+are missing. Use "jira comment" to read all comments.
 
 Options:
   --comment        also show the last comment
@@ -113,25 +113,25 @@ Environment:
 EOF
     ;;
     status) cat <<'EOF'
-Usage: ji status [-i ticket]
-       ji status next [-i ticket]
-       ji status set [status] [-i ticket]
+Usage: jira status [-i ticket]
+       jira status next [-i ticket]
+       jira status set [status] [-i ticket]
 
 Show or change the status of a ticket.
 
-"ji status" shows the current status and the statuses the ticket can be moved to
+"jira status" shows the current status and the statuses the ticket can be moved to
 (the transitions jira allows right now), the next one of $JI_STATUS_FLOW first.
 
-"ji status next" moves the ticket one step forward: to the first status after the
+"jira status next" moves the ticket one step forward: to the first status after the
 current one in $JI_STATUS_FLOW that jira allows right now. $JI_STATUS_FLOW is a comma
 separated list of statuses in their order, e.g.
   Open,Preparing,Ready,In Progress,Code Review,Testing,Ready For Merge,Done
 It stops if the variable is not set, the current status is not in it, or no later
-status is possible. Then use "ji status set".
+status is possible. Then use "jira status set".
 
-"ji status set" moves the ticket to a status that jira allows. The name is matched
-case-insensitively, a part of it is enough if it is unique, e.g. ji status set review.
-Without a name you choose from the valid statuses. With a wrong name ji lists the
+"jira status set" moves the ticket to a status that jira allows. The name is matched
+case-insensitively, a part of it is enough if it is unique, e.g. jira status set review.
+Without a name you choose from the valid statuses. With a wrong name jira lists the
 valid ones. The zsh completion offers them too.
 
 Options:
@@ -139,18 +139,18 @@ Options:
   -h, --help       show this help
 
 Examples:
-  ji status
-  ji status next
-  ji status set "In Progress"
+  jira status
+  jira status next
+  jira status set "In Progress"
 EOF
     ;;
     work) cat <<'EOF'
-Usage: ji work [time] [-i ticket]
-       ji work list [--week] [-i ticket]
+Usage: jira work [time] [-i ticket]
+       jira work list [--week] [-i ticket]
 
 Add a worklog to a ticket.
 
-"ji work list" lists your own worklogs of today, or of this week (since monday) with
+"jira work list" lists your own worklogs of today, or of this week (since monday) with
 --week: per day the tickets with the time you logged on them, the time per day and,
 for several days, the total. With -i only that ticket is listed.
 
@@ -163,14 +163,14 @@ Options:
   -h, --help       show this help
 
 Examples:
-  ji work             log 1h on the ticket of the current branch
-  ji work 0.5h -i COM-1234
-  ji work list        what did I log today?
-  ji work list --week
+  jira work             log 1h on the ticket of the current branch
+  jira work 0.5h -i COM-1234
+  jira work list        what did I log today?
+  jira work list --week
 EOF
     ;;
     list) cat <<'EOF'
-Usage: ji list [options]
+Usage: jira list [options]
 
 The tickets of a sprint, grouped by status, one line each, ordered by priority (highest
 first), as a grid:
@@ -191,7 +191,7 @@ their order, e.g. "Open,Preparing,Ready,In Progress,Code Review,Testing,Ready Fo
 Merge,Done"). Statuses that are not in it come after, sorted by category and name.
 
 The sprint is the sprint of the ticket of -i or of the current branch. If there is
-none, ji asks. With -s or --bug another sprint is used.
+none, jira asks. With -s or --bug another sprint is used.
 
 With --filter (or --prod) the tickets of a saved jira filter are listed instead of a
 sprint. The filter is given by id or exact name.
@@ -207,27 +207,27 @@ Options:
   --merge          also list tickets in $JI_STATUS_MERGE
   -l, --lane NAME  only tickets with a swimlane (label) containing NAME
   --pager          show everything in a pager ($PAGER, default less)
-  -b, --browse     browse the list with fzf: the ticket is shown (like ji view) in a preview
+  -b, --browse     browse the list with fzf: the ticket is shown (like jira view) in a preview
                    while you move through the list, enter opens it in the browser, esc quits
   -i, --issue KEY  ticket to take the sprint from (default: ticket of the current branch)
   -h, --help       show this help
 
 Examples:
-  ji list
-  ji list --me
-  ji list --bug --me
-  ji list -s 9696 -l sperr
-  ji list --filter 12345 --me
-  ji list --prod
-  ji list --prod --browse
+  jira list
+  jira list --me
+  jira list --bug --me
+  jira list -s 9696 -l sperr
+  jira list --filter 12345 --me
+  jira list --prod
+  jira list --prod --browse
 EOF
     ;;
     start) cat <<'EOF'
-Usage: ji start [-i ticket]
+Usage: jira start [-i ticket]
 
 Start working on a ticket: moves it to "In Progress" if it is in Open, Preparing or
 Ready (a ticket in a later status is never set back), and assigns it to you if nobody
-is assigned. The same happens when "ji link add" adds a link.
+is assigned. The same happens when "jira link add" adds a link.
 
 Options:
   -i, --issue KEY  ticket to use (default: ticket of the current branch)
@@ -235,7 +235,7 @@ Options:
 EOF
     ;;
     assign) cat <<'EOF'
-Usage: ji assign [me|none|user] [-i ticket]
+Usage: jira assign [me|none|user] [-i ticket]
 
 Assign a ticket. Without an argument (or with "me") it is assigned to you, "none"
 removes the assignee. Another user is found with the jira user search: the user name,
@@ -246,24 +246,24 @@ Options:
   -h, --help       show this help
 
 Examples:
-  ji assign
-  ji assign none
-  ji assign hoyer
+  jira assign
+  jira assign none
+  jira assign hoyer
 EOF
     ;;
     link) cat <<'EOF'
-Usage: ji link [-i ticket]
-       ji link add [-i ticket]
+Usage: jira link [-i ticket]
+       jira link add [-i ticket]
 
 List all links of a ticket: ARM tickets first, then COM tickets, then other issue
 links and remote links (oldest first). Confluence pages, CI failure links and
 duplicates are hidden, and only the newest merge request links are shown.
 
-"ji link" never changes the ticket. "ji link add" first links the gitlab MR of the
+"jira link" never changes the ticket. "jira link add" first links the gitlab MR of the
 current branch (if it is not linked yet) and, after asking, the current kubectx dev
 space (only if the ticket has no dev space link yet), then lists the links.
 
-If "ji link add" added a link, it also moves the ticket to "In Progress" - but only if it
+If "jira link add" added a link, it also moves the ticket to "In Progress" - but only if it
 is in Open, Preparing or Ready (a later status is never set back) - and assigns it to you
 if nobody is assigned. Nothing of that happens if all links existed already.
 
@@ -277,14 +277,14 @@ Environment:
 EOF
     ;;
     comment) cat <<'EOF'
-Usage: ji comment [-n N] [--full] [--pager] [-i ticket]
-       ji comment add [-m text] [text...] [-i ticket]
+Usage: jira comment [-n N] [--full] [--pager] [-i ticket]
+       jira comment add [-m text] [text...] [-i ticket]
 
 List the comments of a ticket, oldest first, with author, date and id. Jira wiki
-markup is rendered like in "ji view". The output is cut to the terminal height: the
+markup is rendered like in "jira view". The output is cut to the terminal height: the
 newest comments that fit are shown and a hint tells how many older ones are missing.
 
-"ji comment add" adds a comment. The text is taken from -m, from the remaining
+"jira comment add" adds a comment. The text is taken from -m, from the remaining
 arguments, from stdin (when piped), or - if there is none - you write it in your
 editor ($VISUAL, $EDITOR, vi). An empty text adds nothing. The text is jira wiki
 markup, e.g. *bold*, {{code}}, [text|url], [~user].
@@ -298,24 +298,24 @@ Options:
   -h, --help       show this help
 
 Examples:
-  ji comment                          comments of the current ticket
-  ji comment -n 2 -i COM-1234
-  ji comment add "fixed in the MR"
-  ji comment add                      opens your editor
-  echo "deployed to dev01" | ji comment add
+  jira comment                          comments of the current ticket
+  jira comment -n 2 -i COM-1234
+  jira comment add "fixed in the MR"
+  jira comment add                      opens your editor
+  echo "deployed to dev01" | jira comment add
 EOF
     ;;
     completion) cat <<'EOF'
-Usage: ji completion zsh
+Usage: jira completion zsh
 
 Print the zsh completion script. Add to your zshrc:
-  source <(ji completion zsh)
+  source <(jira completion zsh)
 EOF
     ;;
     help) cat <<'EOF'
-Usage: ji help [command]
+Usage: jira help [command]
 
-Show the overview, or the help of one command (same as ji <command> --help).
+Show the overview, or the help of one command (same as jira <command> --help).
 EOF
     ;;
     *) die "no help for unknown command: $1" ;;
@@ -326,9 +326,9 @@ if [ "${1:-}" = completion ]; then
   case "${2:-}" in
     zsh)
       cat <<'ZSH_COMPLETION'
-#compdef ji
+#compdef jira
 
-_ji() {
+_jira() {
   local state
   _arguments -C \
     '(- *)'{-h,--help}'[show help]' \
@@ -350,7 +350,7 @@ _ji() {
         'completion:print shell completion'
         'help:show help of a command'
       )
-      _describe -t commands 'ji command' cmds ;;
+      _describe -t commands 'jira command' cmds ;;
     args)
       local -a issue
       issue=('(-i --issue)'{-i,--issue}'[ticket to use (default: ticket of the branch)]:ticket:'
@@ -371,7 +371,7 @@ _ji() {
         status)
           if [[ $words[2] == set ]] && (( CURRENT == 3 )); then
             local -a st
-            st=("${(@f)$(ji status targets 2>/dev/null)}")
+            st=("${(@f)$(jira status targets 2>/dev/null)}")
             compadd -a st
           else
             _arguments $issue '1:action:(next set)'
@@ -397,11 +397,11 @@ _ji() {
   esac
 }
 
-compdef _ji ji
+compdef _jira jira
 ZSH_COMPLETION
       exit 0 ;;
     -h|--help) help_for completion; exit 0 ;;
-    *) echo "usage: ji completion zsh" >&2; exit 1 ;;
+    *) echo "usage: jira completion zsh" >&2; exit 1 ;;
   esac
 fi
 
@@ -427,14 +427,14 @@ jira_base() {
 
 # --- cache -------------------------------------------------------------------
 
-# Small cache for lookups that hardly change (sprints, who you are), in ~/.cache/ji.
+# Small cache for lookups that hardly change (sprints, who you are), in ~/.cache/jira.
 # JI_CACHE_TTL = seconds an entry is used (default 60, 0 = no cache).
 cache_ttl() {
   local t=${JI_CACHE_TTL:-60}
   [[ "$t" =~ ^[0-9]+$ ]] || t=60
   echo "$t"
 }
-cache_file() { echo "${XDG_CACHE_HOME:-$HOME/.cache}/ji/${JIRA_URL//[^A-Za-z0-9]/_}/${1//[^A-Za-z0-9._-]/_}"; }
+cache_file() { echo "${XDG_CACHE_HOME:-$HOME/.cache}/jira/${JIRA_URL//[^A-Za-z0-9]/_}/${1//[^A-Za-z0-9._-]/_}"; }
 
 # cache_get NAME [MAX_AGE]: print the cached text if it is younger than MAX_AGE seconds
 cache_get() {
@@ -483,7 +483,7 @@ jira_api() {
     msg=$(jq -r 'try ([.errorMessages[]?, (.errors // {} | to_entries[] | "\(.key): \(.value)"), .message?]
                       | map(select(. != null and . != "")) | join("; ")) catch ""' <<<"$res" 2>/dev/null || true)
     if [ "$code" = 401 ]; then msg="${msg:+$msg, }check JIRA_API_TOKEN and JIRA_AUTH_TYPE"; fi
-    echo "ji: jira $method /${path%%\?*}: HTTP $code${msg:+: $msg}" >&2
+    echo "jira: jira $method /${path%%\?*}: HTTP $code${msg:+: $msg}" >&2
     return 1
   fi
   printf '%s\n' "$res"
@@ -506,7 +506,7 @@ optional_ticket() {
   if [[ "$t" =~ ^[A-Z][A-Z0-9]*-[0-9]+$ ]]; then echo "$t"; fi
 }
 
-# --- ji open -----------------------------------------------------------------
+# --- jira open -----------------------------------------------------------------
 
 # print the key of the ARM ticket linked to a ticket ("Requires" link to an ARM-* issue)
 JQ_ARM='[(.fields.issuelinks // [])[]
@@ -531,12 +531,12 @@ cmd_open() {
     local com=$ticket
     ticket=$(arm_ticket "$com")
     [ -n "$ticket" ] || die "$com has no linked ARM ticket"
-    echo "ji: opening $ticket" >&2
+    echo "jira: opening $ticket" >&2
   fi
   cmd.exe /c start "$(jira_base)/browse/${ticket}" &> /dev/null
 }
 
-# --- ji view -----------------------------------------------------------------
+# --- jira view -----------------------------------------------------------------
 
 # Renders the jira wiki markup of descriptions and comments for the terminal.
 # Bold is shown as color, no pager is used and long texts are cut after a few lines.
@@ -667,7 +667,7 @@ def clipRows($n; $hint):
     | (($all | length) - (.o | length)) as $m
     | .o + [col(P.dim; "… \($m) more line" + (if $m == 1 then "" else "s" end) + " (\($hint))")]
   end;
-def clipRows($n): clipRows($n; "ji view --full");
+def clipRows($n): clipRows($n; "jira view --full");
 
 EOF
 )
@@ -735,7 +735,7 @@ compute_limits() {
     # output must fit into the terminal: leave room for the next prompt
     maxRows=$(( $(tput lines 2>/dev/null || echo 22) - 2 ))
   fi
-  # inside the fzf preview of "ji list --browse" the width is the one of the preview window
+  # inside the fzf preview of "jira list --browse" the width is the one of the preview window
   if [ -n "${FZF_PREVIEW_COLUMNS:-}" ]; then width=$FZF_PREVIEW_COLUMNS; fi
   # JI_VIEW_LINES overrides the height (0 = no limit), no limit when not printing to a terminal
   if [ -n "${JI_VIEW_LINES:-}" ]; then
@@ -779,7 +779,7 @@ cmd_view() {
   arm=$(jq -r "$JQ_ARM" <<<"$json")
   if [ -n "$arm" ] && [[ "$ticket" != ARM-* ]]; then
     armJson=$(jira_api GET "issue/$arm?fields=summary,status,$plannedField") \
-      || { echo "ji: could not load $arm" >&2; armJson=null; }
+      || { echo "jira: could not load $arm" >&2; armJson=null; }
   fi
   local out
   out=$(jq -r --argjson color "$color" --arg reset $'\e[0m' --arg jira "$(jira_base)" \
@@ -789,7 +789,7 @@ cmd_view() {
   show_output "$out" "$pager"
 }
 
-# --- ji comment --------------------------------------------------------------
+# --- jira comment --------------------------------------------------------------
 
 # list the comments of a ticket, newest last; as many of the newest as fit the terminal
 JQ_COMMENTS=$(cat <<'EOF'
@@ -853,7 +853,7 @@ comment_list() {
   show_output "$out" "$pager"
 }
 
-# ji comment add [-m text | text...]: the text comes from the arguments, stdin or your editor
+# jira comment add [-m text | text...]: the text comes from the arguments, stdin or your editor
 comment_add() {
   local text="" words=() ticket body id
   while [ $# -gt 0 ]; do
@@ -869,7 +869,7 @@ comment_add() {
   fi
   if [ -z "$text" ] && [ -t 0 ]; then
     local file editor
-    file=$(mktemp "${TMPDIR:-/tmp}/ji-comment.XXXXXX")
+    file=$(mktemp "${TMPDIR:-/tmp}/jira-comment.XXXXXX")
     editor=${VISUAL:-${EDITOR:-vi}}
     # shellcheck disable=SC2086 # the editor command may contain arguments
     $editor "$file"
@@ -883,18 +883,18 @@ comment_add() {
   ticket=$(current_ticket)
   body=$(jira_api POST "issue/$ticket/comment" "$(jq -n -c --arg b "$text" '{body: $b}')")
   id=$(jq -r '.id // empty' <<<"$body")
-  echo "ji: comment added to $ticket: $(jira_base)/browse/$ticket?focusedCommentId=$id"
+  echo "jira: comment added to $ticket: $(jira_base)/browse/$ticket?focusedCommentId=$id"
 }
 
 cmd_comment() {
   case "${1:-}" in
     add) shift; comment_add "$@" ;;
     ""|-*) comment_list "$@" ;;
-    *) die "unknown argument for comment: $1 (use: ji comment [add])" ;;
+    *) die "unknown argument for comment: $1 (use: jira comment [add])" ;;
   esac
 }
 
-# --- ji list -----------------------------------------------------------------
+# --- jira list -----------------------------------------------------------------
 
 # the sprint of a ticket as "id<TAB>name", nothing if it has none
 ticket_sprint() {
@@ -926,8 +926,8 @@ pick_sprint() {
   fi
   if [ -z "$sprint" ]; then
     [ -t 0 ] || die "no sprint found${ticket:+ for $ticket}, give one with -s (id or exact name)"
-    echo "ji: no sprint found${ticket:+ for $ticket}." >&2
-    read -r -p "ji: sprint (id or exact name): " answer || answer=""
+    echo "jira: no sprint found${ticket:+ for $ticket}." >&2
+    read -r -p "jira: sprint (id or exact name): " answer || answer=""
     [ -n "$answer" ] || die "no sprint given"
     sprint=$(resolve_sprint "$answer")
   fi
@@ -1095,7 +1095,7 @@ cmd_list() {
   if [ "$browse" = 1 ]; then browse_list "$out"; else show_output "$out" "$pager"; fi
 }
 
-# ji list --browse: the list in fzf, the ticket under the cursor (ji view) as preview
+# jira list --browse: the list in fzf, the ticket under the cursor (jira view) as preview
 browse_list() {
   local self esc=$'\e'
   self=$(printf '%q' "$(readlink -f "$0")")
@@ -1110,7 +1110,7 @@ browse_list() {
 # the ticket key of a line of the list, nothing for the title and the status lines
 browse_key() { sed -nE 's/^ +([A-Z][A-Z0-9]*-[0-9]+)( .*)?$/\1/p' <<<"$1"; }
 
-# ji _browse view|open LINE: used by fzf (preview and enter)
+# jira _browse view|open LINE: used by fzf (preview and enter)
 cmd_browse() {
   local what=${1:-} key
   key=$(browse_key "${2:-}")
@@ -1122,7 +1122,7 @@ cmd_browse() {
   esac
 }
 
-# --- ji status ---------------------------------------------------------------
+# --- jira status ---------------------------------------------------------------
 
 # the transitions of a ticket, one per target status:
 # transition id, transition name, target status id, target status name (tab separated)
@@ -1162,7 +1162,7 @@ status_choose() {
     echo "  $i  $name" >&2
     i=$((i + 1))
   done <<<"$lines"
-  read -r -p "ji: number: " answer || return 1
+  read -r -p "jira: number: " answer || return 1
   [[ "$answer" =~ ^[0-9]+$ ]] && [ "$answer" -ge 1 ] && [ "$answer" -le "$n" ] || return 1
   sed -n "${answer}p" <<<"$lines"
 }
@@ -1174,7 +1174,7 @@ status_move() {
   name=$(cut -f4 <<<"$line")
   jira_api POST "issue/$ticket/transitions" "$(jq -n -c --arg id "$id" '{transition: {id: $id}}')" >/dev/null \
     || die "could not move $ticket to $name (jira may require more fields, change it in the browser)"
-  echo "ji: $ticket: $from → $name"
+  echo "jira: $ticket: $from → $name"
 }
 
 cmd_status() {
@@ -1182,7 +1182,7 @@ cmd_status() {
   [ $# -eq 0 ] || shift
   case "$sub" in
     ""|next|set|targets) ;;
-    *) die "unknown argument for status: $sub (use: ji status [next|set <status>])" ;;
+    *) die "unknown argument for status: $sub (use: jira status [next|set <status>])" ;;
   esac
   [ "$sub" = set ] || [ $# -eq 0 ] || die "unexpected argument for status: $1"
 
@@ -1225,18 +1225,18 @@ cmd_status() {
       state=$(status_next "$curName" "$targets")
       first=$(head -n1 <<<"$state")
       case "$first" in
-        noflow) die "JI_STATUS_FLOW is not set (e.g. \"Open,In Progress,Code Review,Done\"), use: ji status set <status>" ;;
-        offboard) die "$curName is not in JI_STATUS_FLOW, use: ji status set <status>" ;;
-        last) die "no later status of JI_STATUS_FLOW is possible for $ticket ($curName), use: ji status set <status>" ;;
+        noflow) die "JI_STATUS_FLOW is not set (e.g. \"Open,In Progress,Code Review,Done\"), use: jira status set <status>" ;;
+        offboard) die "$curName is not in JI_STATUS_FLOW, use: jira status set <status>" ;;
+        last) die "no later status of JI_STATUS_FLOW is possible for $ticket ($curName), use: jira status set <status>" ;;
       esac
       cands=$(tail -n +2 <<<"$state")
       count=$(wc -l <<<"$cands")
       if [ "$count" -eq 1 ]; then
         pick=$cands
       else
-        echo "ji: several next statuses for $ticket ($curName):" >&2
+        echo "jira: several next statuses for $ticket ($curName):" >&2
         pick=$(status_choose "$cands") \
-          || die "several next statuses ($(cut -f4 <<<"$cands" | paste -sd',' - | sed 's/,/, /g')), use: ji status set <status>"
+          || die "several next statuses ($(cut -f4 <<<"$cands" | paste -sd',' - | sed 's/,/, /g')), use: jira status set <status>"
       fi
       status_move "$ticket" "$curName" "$pick" ;;
 
@@ -1245,7 +1245,7 @@ cmd_status() {
       local want="$*" valid found n pick
       valid=$(cut -f4 <<<"$targets" | paste -sd',' - | sed 's/,/, /g')
       if [ -z "$want" ]; then
-        if [ -t 0 ]; then echo "ji: $ticket is in $curName, valid statuses:" >&2; fi
+        if [ -t 0 ]; then echo "jira: $ticket is in $curName, valid statuses:" >&2; fi
         pick=$(status_choose "$targets") || die "no status given. Valid statuses: $valid"
       else
         found=$(awk -F'\t' -v q="${want,,}" 'tolower($4) == q || tolower($2) == q { print }' <<<"$targets")
@@ -1261,7 +1261,7 @@ cmd_status() {
   esac
 }
 
-# --- ji start / ji assign ----------------------------------------------------
+# --- jira start / jira assign ----------------------------------------------------
 
 cmd_start() {
   [ $# -eq 0 ] || die "unexpected argument for start: $1"
@@ -1282,7 +1282,7 @@ resolve_user() {
 }
 
 cmd_assign() {
-  [ $# -le 1 ] || die "usage: ji assign [me|none|user] [-i ticket]"
+  [ $# -le 1 ] || die "usage: jira assign [me|none|user] [-i ticket]"
   local who=${1:-me} ticket me login="" name="" found n
   ticket=$(current_ticket)
   case "${who,,}" in
@@ -1304,12 +1304,12 @@ cmd_assign() {
   esac
   jira_api PUT "issue/$ticket/assignee" \
     "$(jq -n -c --arg n "$login" 'if $n == "" then {name: null} else {name: $n} end')" >/dev/null
-  if [ -n "$login" ]; then echo "ji: assigned $ticket to ${name:-$login}"; else echo "ji: $ticket is now unassigned"; fi
+  if [ -n "$login" ]; then echo "jira: assigned $ticket to ${name:-$login}"; else echo "jira: $ticket is now unassigned"; fi
 }
 
-# --- ji work -----------------------------------------------------------------
+# --- jira work -----------------------------------------------------------------
 
-# ji work list [--week]: your worklogs, grouped by day
+# jira work list [--week]: your worklogs, grouped by day
 JQ_WORKLIST=$(cat <<'EOF'
 def padr($n): . + sp([$n - length, 0] | max);
 def hm: (. / 60 | floor) as $m
@@ -1344,7 +1344,7 @@ work_list() {
   for a in "$@"; do
     case "$a" in
       --week) week=1 ;;
-      *) die "unknown argument for work list: $a (use: ji work list [--week])" ;;
+      *) die "unknown argument for work list: $a (use: jira work list [--week])" ;;
     esac
   done
   local from jql json me logs key width maxRows
@@ -1367,14 +1367,14 @@ work_list() {
 
 cmd_work() {
   if [ "${1:-}" = list ]; then shift; work_list "$@"; return; fi
-  [ $# -le 1 ] || die "usage: ji work [time] [-i ticket]  or  ji work list [--week]"
+  [ $# -le 1 ] || die "usage: jira work [time] [-i ticket]  or  jira work list [--week]"
   local workTime=${1:-1h} ticket
   ticket=$(current_ticket)
   jira_api POST "issue/$ticket/worklog" "$(jq -n -c --arg t "$workTime" '{timeSpent: $t}')" >/dev/null
-  echo "ji: logged $workTime on $ticket"
+  echo "jira: logged $workTime on $ticket"
 }
 
-# --- ji link -----------------------------------------------------------------
+# --- jira link -----------------------------------------------------------------
 
 DEV_URL_PART="-inv.vcw01.lp.pps.stargate.ipoque"
 
@@ -1383,7 +1383,7 @@ add_remote_link() {
   local ticket=$1 url=$2 title=$3
   jira_api POST "issue/$ticket/remotelink" \
     "$(jq -n -c --arg u "$url" --arg t "$title" '{object: {url: $u, title: $t}}')" >/dev/null
-  echo "ji: linked $title: $url"
+  echo "jira: linked $title: $url"
   linkAdded=1
 }
 
@@ -1393,36 +1393,36 @@ add_remote_link() {
 start_work() {
   local ticket=$1 json status assignee line me login name
   json=$(jira_api GET "issue/$ticket?fields=status,assignee") \
-    || { echo "ji: could not read status and assignee of $ticket" >&2; return 0; }
+    || { echo "jira: could not read status and assignee of $ticket" >&2; return 0; }
   status=$(jq -r '.fields.status.name // ""' <<<"$json")
   assignee=$(jq -r '.fields.assignee.displayName // ""' <<<"$json")
 
   if [ "${status,,}" = "in progress" ]; then
-    echo "ji: $ticket is already In Progress"
+    echo "jira: $ticket is already In Progress"
   elif [[ "${status,,}" != open && "${status,,}" != preparing && "${status,,}" != ready ]]; then
     # a later status (code review, testing, ...) must not be set back
-    echo "ji: $ticket is in $status, status unchanged"
+    echo "jira: $ticket is in $status, status unchanged"
   else
     line=$(status_targets "$ticket" | awk -F'\t' 'tolower($4) == "in progress" { print; exit }')
     if [ -n "$line" ]; then
       ( status_move "$ticket" "$status" "$line" ) || true
     else
-      echo "ji: cannot move $ticket from $status to In Progress (jira has no such transition)" >&2
+      echo "jira: cannot move $ticket from $status to In Progress (jira has no such transition)" >&2
     fi
   fi
 
   if [ -n "$assignee" ]; then
-    echo "ji: $ticket is assigned to $assignee"
+    echo "jira: $ticket is assigned to $assignee"
   else
     me=$(me_json fresh) || me=""
     login=$(jq -r '.name // .key // empty' <<<"${me:-null}")
     if [ -z "$login" ]; then
-      echo "ji: could not find out who you are, $ticket stays unassigned" >&2
+      echo "jira: could not find out who you are, $ticket stays unassigned" >&2
     elif jira_api PUT "issue/$ticket/assignee" "$(jq -n -c --arg n "$login" '{name: $n}')" >/dev/null; then
       name=$(jq -r '.displayName // empty' <<<"$me")
-      echo "ji: assigned $ticket to ${name:-$login}"
+      echo "jira: assigned $ticket to ${name:-$login}"
     else
-      echo "ji: could not assign $ticket to you" >&2
+      echo "jira: could not assign $ticket to you" >&2
     fi
   fi
 }
@@ -1503,7 +1503,7 @@ cmd_link() {
   case "${1:-}" in
     "") ;;
     add) add=1 ;;
-    *) die "unknown argument for link: $1 (use: ji link [add])" ;;
+    *) die "unknown argument for link: $1 (use: jira link [add])" ;;
   esac
   [ $# -le 1 ] || die "unexpected argument for link: $2"
   ticket=$(current_ticket)
@@ -1528,23 +1528,23 @@ add_links() {
     if jq -e --arg u "$mrUrl" \
          'def norm: sub("/$"; "") | sub("/-/"; "/"); ($u | norm) as $n | any(.[]; (.object.url // "" | norm) == $n)' \
          <<<"$remote" >/dev/null; then
-      echo "ji: MR already linked: $mrUrl"
+      echo "jira: MR already linked: $mrUrl"
     else
       repo=$(basename "$(git rev-parse --show-toplevel)")
       add_remote_link "$ticket" "$mrUrl" "MR $repo"
     fi
   else
-    echo "ji: no merge request found for the current branch, skipping MR link" >&2
+    echo "jira: no merge request found for the current branch, skipping MR link" >&2
   fi
 
   # dev space of the current kubectx: only offered when the ticket has none
   if jq -e --arg p "$DEV_URL_PART" \
        'any(.[]; (.object.title // "" | startswith("devSpace")) or (.object.url // "" | contains($p)))' \
        <<<"$remote" >/dev/null; then
-    echo "ji: dev space already linked, keeping it"
+    echo "jira: dev space already linked, keeping it"
   elif [ -t 0 ]; then
     ctx=$(kubectx -c)
-    read -r -p "ji: no dev space linked to $ticket. Add devSpace $ctx? [y/N] " answer || answer=n
+    read -r -p "jira: no dev space linked to $ticket. Add devSpace $ctx? [y/N] " answer || answer=n
     case "$answer" in
       y|Y|yes|YES)
         add_remote_link "$ticket" "https://${ctx}${DEV_URL_PART}/#/investigation" "devSpace $ctx" ;;
@@ -1594,5 +1594,5 @@ case "$cmd" in
   -h|--help) usage ;;
   help) help_for "${rest[0]:-}" ;;
   "") usage >&2; exit 1 ;;
-  *) echo "ji: unknown command: $cmd" >&2; usage >&2; exit 1 ;;
+  *) echo "jira: unknown command: $cmd" >&2; usage >&2; exit 1 ;;
 esac
