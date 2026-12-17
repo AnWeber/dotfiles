@@ -4,13 +4,25 @@ weeks=8
 while [[ "$#" -gt 0 ]]; do
   case $1 in
       --erase) erase=1 ;;
+      -f|--force) force=1 ;;
       --merged) onlymerged=1 ;;
       --fetch) fetch=1 ;;
       --count) onlycount=1 ;;
       --no-color) nocolor=1 ;;
-      --user) user="$2" ;;
-      --weeks) weeks="$2" ;;
-      --me) user="Weber[[:space:]]Andreas|Andreas[[:space:]]Weber";;
+      --user)
+        user=${2:-}
+        if [ -z "$user" ]; then
+          echo "git stale: --user needs a name" >&2
+          exit 2
+        fi
+        shift ;;
+      --weeks) weeks="$2"; shift ;;
+      --me)
+        user=$(git config --get user.name || true)
+        if [ -z "$user" ]; then
+          echo "git stale: --me needs user.name to be set in the git config" >&2
+          exit 2
+        fi ;;
   esac
   shift
 done
@@ -46,13 +58,43 @@ unprotected_remote_branches() {
   done
 }
 
+# ask before a remote branch is deleted; returns 0 = delete, 1 = keep
+# --force skips the question, [a]ll answers yes from now on, [q]uit stops erasing
+confirm_erase() {
+  [ -n "$force" ] && return 0
+  if ! { : </dev/tty; } 2>/dev/null; then
+    echo "  not erased: no terminal to ask on (use --force)" >&2
+    return 1
+  fi
+  local answer
+  read -r -p "  delete '$1' on origin? [y/N/a/q] " answer </dev/tty || answer=q
+  case ${answer,,} in
+    y|yes) return 0 ;;
+    a|all) force=1; return 0 ;;
+    q|quit) erase=""; return 1 ;;
+    *) return 1 ;;
+  esac
+}
+
 allBranches=$(git branch --format='%(refname:short)' -r | unprotected_remote_branches)
 merged=$(git branch --format='%(refname:short)' -r --merged $defaultbranch | unprotected_remote_branches)
 
 for branch in ${allBranches[@]}; do
   noOriginBranch=$(echo $branch | sed 's;origin/;;g')
   ((count=count+1))
-  if [[ " ${merged[*]} " =~ "$branch" ]]; then
+
+  # --me / --user: only branches whose latest commit was authored by $user,
+  # merged ones included, so --erase never touches other people's branches
+  # (case-insensitive, partial names work: --user weber)
+  if ! [ -z "$user" ]; then
+    author=$(git log -1 --format="%an" $branch)
+    if [[ "${author,,}" != *"${user,,}"* ]]; then
+      continue
+    fi
+  fi
+
+  # exact match (a plain substring test would treat "feat" as merged when "feature-x" is)
+  if grep -Fxq -- "$branch" <<<"$merged"; then
     ((countMerged=countMerged+1))
     if ! [ -z "$onlycount" ]; then
       continue
@@ -62,7 +104,7 @@ for branch in ${allBranches[@]}; do
     else
       git log --format="$branch (merged) | %cr | %s | %an" $branch | head -n 1 | sort -r | sed 's;origin/;;g' | head -10
     fi
-    if ! [ -z "$erase" ]; then
+    if ! [ -z "$erase" ] && confirm_erase "$noOriginBranch"; then
       git push origin -d $noOriginBranch || true
     fi
   else
@@ -76,11 +118,6 @@ for branch in ${allBranches[@]}; do
         continue
       fi
 
-      if ! [ -z "$user" ]; then
-        if [ -z "$(git log --format="$branch | %cr | %s | %an" $branch | head -n 1 | sort -r | sed 's;origin/;;g' | head -10 | grep -E $user)" ]; then
-            continue
-        fi
-      fi
       ((countStale=countStale+1))
       if ! [ -z "$onlycount" ]; then
         continue
@@ -90,7 +127,7 @@ for branch in ${allBranches[@]}; do
       else
         git log --format="$branch | %cr | %s | %an" $branch | head -n 1 | sort -r | sed 's;origin/;;g' | head -10
       fi
-      if ! [ -z "$erase" ]; then
+      if ! [ -z "$erase" ] && confirm_erase "$noOriginBranch"; then
         git push origin -d $noOriginBranch || true
       fi
     fi

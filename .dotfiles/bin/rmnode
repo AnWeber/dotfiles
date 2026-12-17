@@ -1,10 +1,25 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-folder=$1
-if [ -z $1 ]; then
-  folder="node_modules"
+folder=${1:-node_modules}
+
+# directories skipped while searching for $folder (only when a folder is given)
+IGNORED=(node_modules)
+
+# -name takes a glob, so `rmnode '*'` or `rmnode .` would match far too much
+if [[ $folder == */* || $folder == *[*?[]* || $folder == . || $folder == .. ]]; then
+  echo "rmnode: '$folder' must be a plain folder name" >&2
+  exit 2
 fi
 
+prune=()
+if (($# > 0)); then
+  for dir in "${IGNORED[@]}"; do
+    # a folder named explicitly is never ignored
+    [[ $dir == "$folder" ]] && continue
+    prune+=(-o -name "$dir")
+  done
+fi
 
-
-find . -name $folder -type d -prune -exec echo '{}' \; -exec rm -rf {} \;
+find . \( -false "${prune[@]}" \) -type d -prune -o \
+  -name "$folder" -type d -prune -print -exec rm -rf -- {} \;

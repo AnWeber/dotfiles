@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# kenv - show and change environment variables of a pod
+#
+# Usage: kenv list [-p pod] [-n namespace] [-c container]
+#        kenv get VAR [-p pod] [-n namespace] [-c container]
+#        kenv set VAR=value [VAR2=value2 ...] [-p pod] [-n namespace] [-c container]
+#        kenv completion zsh   # print zsh completion (source <(kenv completion zsh))
+#   list   print all environment variables (NAME=value) of the pod
+#   get    print the value of one variable (exit 1 if it is not set)
+#   set    change variables (VAR- removes one) on the controller owning the pod
+#          (Deployment, StatefulSet or DaemonSet) and restart it
+#   -p     pod name prefix (e.g. "api" finds api-7d9c8b6f5-x2k4p)
+#   -n     namespace (default: namespace of the current context)
+#   -c     only this container (default: all containers)
+#
+# Pod: -p prefix, otherwise $KENV_POD, otherwise the first pod in the namespace.
+#      Unlike klog this is a prefix match, not a substring match.
+# Values taken from secrets/configmaps/fields are shown as <secret:name/key>,
+# <configmap:name/key>, ... and never resolved. Variables injected with envFrom
+# are only reported on stderr.
+#
+# Env: KENV_POD  pod name prefix used when -p is not given
+
+set -euo pipefail
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+die() { echo "kenv: $*" >&2; exit 1; }
+
+if [ "${1:-}" = completion ]; then
+  case "${2:-}" in
+    zsh)
+      cat <<'ZSH_COMPLETION'
+#compdef kenv
+
+_kenv_nsargs() {
+  local i
+  reply=()
+  for ((i = 1; i < ${#words}; i++)); do
+    if [[ ${words[i]} == -n || ${words[i]} == --namespace ]]; then
+      reply=(-n ${words[i+1]})
+    fi
+  done
+}
+
+_kenv_pods() {
+  local -a pods reply
+  _kenv_nsargs
+  pods=(${(f)"$(kubectl get pods $reply --no-headers -o custom-columns=:metadata.name 2>/dev/null)"})
+  compadd -X 'pod' -a pods
+}
+
+_kenv_namespaces() {
+  local -a namespaces
+  namespaces=(${(f)"$(kubectl get namespaces --no-headers -o custom-columns=:metadata.name 2>/dev/null)"})
+  compadd -X 'namespace' -a namespaces
+}
+
+# variable names of the pod that would be used by "kenv list"
+_kenv_vars() {
+  local -a args vars
+  local i
+  for ((i = 1; i < ${#words}; i++)); do
+    case ${words[i]} in
+      -p|--pod|-n|--namespace|-c|--container) args+=(${words[i]} ${words[i+1]}) ;;
+    esac
+  done
+  vars=(${(f)"$(command kenv list $args 2>/dev/null)"})
+  vars=(${vars#\[*\] })
+  vars=(${vars%%=*})
+  if [[ $1 == set ]]; then
+    compadd -X 'variable' -S '=' -a vars
+  else
+    compadd -X 'variable' -a vars
+  fi
+}
+
+_kenv() {
+  local curcontext="$curcontext" state line
+  typeset -A opt_args
+  _arguments -C -s \
+    '(-p --pod)'{-p,--pod}'[pod name prefix]:pod:_kenv_pods' \
+    '(-n --namespace)'{-n,--namespace}'[namespace]:namespace:_kenv_namespaces' \
+    '(-c --container)'{-c,--container}'[only this container]:container:' \
+    '(- *)'{-h,--help}'[show help]' \
+    '1:command:(list get set completion)' \
+    '*:argument:->args'
+  if [[ $state == args ]]; then
+    case $line[1] in
+      get) [[ ${#line} -le 2 ]] && _kenv_vars get ;;
+      set) _kenv_vars set ;;
+      completion) compadd zsh ;;
+    esac
+  fi
+}
+
+compdef _kenv kenv
+ZSH_COMPLETION
+      exit 0 ;;
+    *) echo "usage: kenv completion zsh" >&2; exit 1 ;;
+  esac
+fi
+
+pod_prefix=""; container=""; ns=(); positional=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p|--pod)       [ $# -ge 2 ] || die "$1 needs a value"; pod_prefix=$2; shift ;;
+    -n|--namespace) [ $# -ge 2 ] || die "$1 needs a value"; ns=(-n "$2"); shift ;;
+    -c|--container) [ $# -ge 2 ] || die "$1 needs a value"; container=$2; shift ;;
+    -h|--help)      usage; exit 0 ;;
+    -*)             echo "kenv: unknown option: $1" >&2; usage >&2; exit 1 ;;
+    *)              positional+=("$1") ;;
+  esac
+  shift
+done
+
+[ ${#positional[@]} -gt 0 ] || { usage >&2; exit 1; }
+cmd=${positional[0]}
+args=("${positional[@]:1}")
+
+command -v kubectl >/dev/null || die "kubectl not found"
+command -v jq >/dev/null || die "jq not found"
+
+# resolve the pod name from -p, $KENV_POD or the first pod; sets $pod
+resolve_pod() {
+  local prefix=${pod_prefix:-${KENV_POD:-}} all matches
+  all=$(kubectl get pods "${ns[@]}" --no-headers -o custom-columns=:metadata.name)
+  matches=$(awk -v p="$prefix" 'index($0, p) == 1' <<<"$all")
+  if [ -z "$matches" ]; then
+    if [ -n "$prefix" ]; then die "no pod with prefix '$prefix'"; else die "no pods found"; fi
+  fi
+  pod=$(head -n 1 <<<"$matches")
+  echo "kenv: using pod $pod" >&2
+  local others; others=$(($(wc -l <<<"$matches") - 1))
+  if [ -n "$prefix" ] && [ "$others" -gt 0 ]; then
+    echo "kenv: $others other match(es): $(tail -n +2 <<<"$matches" | head -n 5 | paste -sd' ' -)$([ "$others" -gt 5 ] && echo ' ...')" >&2
+  fi
+}
+
+# print env of the pod as JSON array of {c: container, n: name, v: value}
+# (notes about envFrom go to stderr)
+pod_env() {
+  local json names
+  json=$(kubectl get pod "$pod" "${ns[@]}" -o json)
+  names=$(jq -r --arg c "$container" \
+    '.spec.containers | map(select($c == "" or .name == $c) | .name) | join(",")' <<<"$json")
+  [ -n "$names" ] || die "container '$container' not found in pod $pod"
+  jq -r --arg c "$container" '
+    .spec.containers[] | select($c == "" or .name == $c) | .name as $cn
+    | (.envFrom // [])[]
+    | "kenv: [\($cn)] also uses envFrom \(
+        if .configMapRef then "configmap/\(.configMapRef.name)" else "secret/\(.secretRef.name)" end)"' \
+    <<<"$json" >&2
+  jq -c --arg c "$container" '
+    def val:
+      if .valueFrom == null then (.value // "")
+      elif .valueFrom.secretKeyRef    then "<secret:\(.valueFrom.secretKeyRef.name)/\(.valueFrom.secretKeyRef.key)>"
+      elif .valueFrom.configMapKeyRef then "<configmap:\(.valueFrom.configMapKeyRef.name)/\(.valueFrom.configMapKeyRef.key)>"
+      elif .valueFrom.fieldRef        then "<field:\(.valueFrom.fieldRef.fieldPath)>"
+      elif .valueFrom.resourceFieldRef then "<resource:\(.valueFrom.resourceFieldRef.resource)>"
+      else "<unknown>" end;
+    [ .spec.containers[] | select($c == "" or .name == $c) | .name as $cn
+      | (.env // [])[] | {c: $cn, n: .name, v: val} ]
+    | sort_by([.c, .n])' <<<"$json"
+}
+
+# number of containers shown (prefix lines with the container name if > 1)
+multi() { jq -r 'map(.c) | unique | length > 1' <<<"$1"; }
+
+cmd_list() {
+  [ ${#args[@]} -eq 0 ] || die "list takes no arguments"
+  resolve_pod
+  local vars; vars=$(pod_env)
+  jq -r --argjson multi "$(multi "$vars")" \
+    '.[] | (if $multi then "[\(.c)] " else "" end) + "\(.n)=\(.v)"' <<<"$vars"
+}
+
+cmd_get() {
+  [ ${#args[@]} -eq 1 ] || die "usage: kenv get VAR"
+  resolve_pod
+  local vars found; vars=$(pod_env)
+  found=$(jq -c --arg n "${args[0]}" 'map(select(.n == $n))' <<<"$vars")
+  case $(jq 'length' <<<"$found") in
+    0) die "${args[0]} is not set in pod $pod" ;;
+    1) jq -r '.[0].v' <<<"$found" ;;
+    *) jq -r '.[] | "[\(.c)] \(.v)"' <<<"$found" ;;
+  esac
+}
+
+# find the controller (Deployment, StatefulSet, DaemonSet) of the pod; sets $kind and $name
+resolve_owner() {
+  local owner
+  owner_of() {
+    kubectl get "$1" "$2" "${ns[@]}" -o json \
+      | jq -r '(.metadata.ownerReferences // [] | map(select(.controller == true)) | .[0] // empty)
+               | "\(.kind) \(.name)"'
+  }
+  owner=$(owner_of pod "$pod")
+  [ -n "$owner" ] || die "pod $pod has no controller, nothing to restart"
+  read -r kind name <<<"$owner"
+  if [ "$kind" = ReplicaSet ]; then
+    owner=$(owner_of replicaset "$name")
+    [ -n "$owner" ] || die "replicaset $name has no deployment, nothing to restart"
+    read -r kind name <<<"$owner"
+  fi
+  case "$kind" in
+    Deployment|StatefulSet|DaemonSet) ;;
+    *) die "unsupported controller $kind/$name" ;;
+  esac
+}
+
+cmd_set() {
+  [ ${#args[@]} -ge 1 ] || die "usage: kenv set VAR=value [VAR2=value2 ...]"
+  local a
+  for a in "${args[@]}"; do
+    [[ "$a" =~ ^[A-Za-z_][A-Za-z0-9_.-]*(=.*|-)$ ]] || die "invalid argument '$a', expected VAR=value or VAR-"
+  done
+  resolve_pod
+  resolve_owner
+  local res=${kind,,}/$name gen_before gen_after cflag=()
+  [ -n "$container" ] && cflag=(-c "$container")
+
+  gen_before=$(kubectl get "$res" "${ns[@]}" -o jsonpath='{.metadata.generation}')
+  kubectl set env "$res" "${ns[@]}" "${cflag[@]}" "${args[@]}"
+  gen_after=$(kubectl get "$res" "${ns[@]}" -o jsonpath='{.metadata.generation}')
+
+  # changing the pod template already triggers a rollout; restart explicitly if nothing changed
+  if [ "$gen_before" = "$gen_after" ]; then
+    echo "kenv: nothing changed, restarting $res anyway" >&2
+    kubectl rollout restart "$res" "${ns[@]}"
+  fi
+  kubectl rollout status "$res" "${ns[@]}"
+}
+
+case "$cmd" in
+  list) cmd_list ;;
+  get)  cmd_get ;;
+  set)  cmd_set ;;
+  *)    echo "kenv: unknown command: $cmd" >&2; usage >&2; exit 1 ;;
+esac

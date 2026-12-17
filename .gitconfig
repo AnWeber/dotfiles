@@ -11,6 +11,7 @@
   editor = code --wait
   pager = delta
   excludesFile = ~/.gitignore
+	hooksPath = /home/web_andr/.git-hooks
 [filter "lfs"]
   required = true
   clean = git-lfs clean -- %f
@@ -97,7 +98,6 @@
   lg = !git log --pretty=format:\"%C(magenta)%h%Creset -%C(red)%d%Creset %s %C(dim green)(%cr) [%an]\" --abbrev-commit -30
   # output current tag
   current-tag = !bash ~/.dotfiles/git/git-tag-current.sh
-  my = !bash ~/.dotfiles/git/git-my.sh
   # merge last branch in current branch
   mergelast = merge @{-1}
   # open current branch in github/gitlab

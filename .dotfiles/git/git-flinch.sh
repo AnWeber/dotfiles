@@ -5,6 +5,7 @@
 #  - delete all branches merged into the default branch
 #  - ask for every branch that is not merged (or force/ignore with a flag)
 #  - never touch branches matching the keep list
+#  - autostash local changes first and restore them at the end
 #  - optionally clear all stashes
 set -euo pipefail
 
@@ -36,6 +37,7 @@ Options:
   --no-switch        stay on the current branch (it is never deleted)
   --no-fetch         do not fetch
   --no-pr-check      do not protect branches with an open PR/MR (gh / glab)
+  --no-autostash     do not stash local changes (a dirty tree then aborts the switch)
   --stashes          clear all stashes (shas are written to .git/flinch.log)
   --prune-tags       also delete local tags missing on origin
   -h, --help         show this help
@@ -52,6 +54,7 @@ dry_run=0
 no_switch=0
 no_fetch=0
 pr_check=1
+autostash=1
 stashes=0
 prune_tags=0
 while (($#)); do
@@ -62,6 +65,7 @@ while (($#)); do
     --no-switch) no_switch=1 ;;
     --no-fetch) no_fetch=1 ;;
     --no-pr-check) pr_check=0 ;;
+    --no-autostash) autostash=0 ;;
     --stashes) stashes=1 ;;
     --prune-tags) prune_tags=1 ;;
     -h | --help)
@@ -130,13 +134,49 @@ fi
 current=$(git symbolic-ref --quiet --short HEAD || true)
 is_dirty() { [[ -n $(git status --porcelain --untracked-files=no) ]]; }
 
+# autostash: tracked changes are stashed up front and restored when the script
+# ends (also on errors), so switching/pulling always works on a clean tree
+AUTOSTASH_SHA=""
+AUTOSTASH_FAILED=0 # 1: restoring failed, the changes only live in the stash
+restore_autostash() {
+  [[ -n $AUTOSTASH_SHA ]] || return 0
+  local sha=$AUTOSTASH_SHA ref h
+  AUTOSTASH_SHA=""
+  if git stash apply --index --quiet "$sha" 2>/dev/null || git stash apply --quiet "$sha" 2>/dev/null; then
+    # drop the matching entry from the stash list
+    while read -r ref h; do
+      if [[ $h == "$sha" ]]; then
+        git stash drop --quiet "$ref" >/dev/null 2>&1 || true
+        break
+      fi
+    done < <(git stash list --format='%gd %H')
+    say "restored autostashed changes"
+  else
+    AUTOSTASH_FAILED=1
+    warn "could not restore autostashed changes cleanly - they are kept in the stash (never cleared by --stashes), restore with: git stash apply ${sha:0:10}"
+  fi
+}
+trap restore_autostash EXIT
+
+if is_dirty && ((autostash)); then
+  if ((dry_run)); then
+    say "would autostash local changes"
+  elif git stash push --quiet -m "flinch autostash"; then
+    AUTOSTASH_SHA=$(git rev-parse --verify --quiet refs/stash)
+    log_line "autostash $AUTOSTASH_SHA"
+    say "autostashed local changes"
+  else
+    die "could not stash local changes"
+  fi
+fi
+
 stay=0 # 1: the current branch stays checked out and is protected
 if ((no_switch)); then
   stay=1
 elif [[ $current != "$DEFAULT" ]]; then
-  if is_dirty; then
+  if is_dirty && ! ((dry_run && autostash)); then
     if ((dry_run)); then
-      warn "working tree is dirty, a real run would abort (or use --no-switch)"
+      warn "working tree is dirty, a real run would abort (or use --no-switch / autostash)"
     else
       die "working tree is dirty - commit/stash your changes or use --no-switch"
     fi
@@ -316,8 +356,12 @@ if ((${#UNMERGED[@]})); then
 fi
 
 # --------------------------------------------------------------- stashes
+# put the autostashed changes back first, so --stashes cannot clear them
+restore_autostash
 stash_count=$(git stash list | wc -l)
-if ((stashes && stash_count > 0)); then
+if ((stashes && stash_count > 0 && AUTOSTASH_FAILED)); then
+  warn "not clearing stashes: restoring your autostashed changes failed and they are still in the stash"
+elif ((stashes && stash_count > 0)); then
   say ""
   git --no-pager stash list --format="%gd  %h  %cr  %gs"
   if ((dry_run)); then
