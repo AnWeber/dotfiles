@@ -11,7 +11,7 @@
 #                                      list the comments of the ticket
 #        ji comment add [-m text] [-i ticket]
 #                                      add a comment (text from -m, the arguments, stdin or $EDITOR)
-#        ji list [--me|--mine] [--bug] [-s sprint] [--filter f|--prod] [--done] [--merge] [-l lane] [--pager]
+#        ji list [--me|--mine] [--bug] [-s sprint] [--filter f|--prod] [--done] [--merge] [-l lane] [--pager|-b]
 #                                      the tickets of the current sprint (or of a jira filter),
 #                                      grouped by status
 #        ji status [-i ticket]         show the status of the ticket and where it can go
@@ -207,6 +207,8 @@ Options:
   --merge          also list tickets in $JI_STATUS_MERGE
   -l, --lane NAME  only tickets with a swimlane (label) containing NAME
   --pager          show everything in a pager ($PAGER, default less)
+  -b, --browse     browse the list with fzf: the ticket is shown (like ji view) in a preview
+                   while you move through the list, enter opens it in the browser, esc quits
   -i, --issue KEY  ticket to take the sprint from (default: ticket of the current branch)
   -h, --help       show this help
 
@@ -217,6 +219,7 @@ Examples:
   ji list -s 9696 -l sperr
   ji list --filter 12345 --me
   ji list --prod
+  ji list --prod --browse
 EOF
     ;;
     start) cat <<'EOF'
@@ -386,6 +389,7 @@ _ji() {
                 '--done[also list tickets in JI_STATUS_DONE]' \
                 '--merge[also list tickets in JI_STATUS_MERGE]' \
                 '(-l --lane)'{-l,--lane}'[only tickets with a swimlane (label) containing this name]:lane:' \
+                '(-b --browse)'{-b,--browse}'[browse the list with fzf and a ticket preview]' \
                 '--pager[show everything in a pager]' ;;
         assign) _arguments $issue '1:user:(me none)' ;;
         completion) compadd zsh ;;
@@ -402,7 +406,7 @@ ZSH_COMPLETION
 fi
 
 # colors and clickable links (OSC 8) only on a terminal
-if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+if { [ -t 1 ] || [ -n "${JI_FORCE_COLOR:-}" ]; } && [ -z "${NO_COLOR:-}" ]; then
   color=1
 else
   color=0
@@ -731,6 +735,8 @@ compute_limits() {
     # output must fit into the terminal: leave room for the next prompt
     maxRows=$(( $(tput lines 2>/dev/null || echo 22) - 2 ))
   fi
+  # inside the fzf preview of "ji list --browse" the width is the one of the preview window
+  if [ -n "${FZF_PREVIEW_COLUMNS:-}" ]; then width=$FZF_PREVIEW_COLUMNS; fi
   # JI_VIEW_LINES overrides the height (0 = no limit), no limit when not printing to a terminal
   if [ -n "${JI_VIEW_LINES:-}" ]; then
     [[ "$JI_VIEW_LINES" =~ ^[0-9]+$ ]] || die "JI_VIEW_LINES must be a number (0 = no limit)"
@@ -1007,7 +1013,7 @@ EOF
 DEFAULT_STATUS_DONE="Done,Closed,2nd Review"
 
 cmd_list() {
-  local showDone=0 showMerge=0 mine=0 allSprints=0 bug=0 pager=0 laneFilter="" sprintArg="" filterArg="" prod=0 a
+  local showDone=0 showMerge=0 mine=0 allSprints=0 bug=0 pager=0 laneFilter="" sprintArg="" filterArg="" prod=0 browse=0 a
   while [ $# -gt 0 ]; do
     a=$1
     case "$a" in
@@ -1020,6 +1026,7 @@ cmd_list() {
       --done) showDone=1 ;;
       --merge) showMerge=1 ;;
       --pager) pager=1 ;;
+      -b|--browse) browse=1 ;;
       -l|--lane) [ $# -ge 2 ] || die "$a needs a swimlane name"; laneFilter=$2; shift ;;
       -s|--sprint) [ $# -ge 2 ] || die "$a needs a sprint id or name"; sprintArg=$2; shift ;;
       *) die "unknown argument for list: $a" ;;
@@ -1067,6 +1074,13 @@ cmd_list() {
   fi
   jql+=" ORDER BY priority DESC, Rank ASC"
   compute_limits
+  if [ "$browse" = 1 ]; then
+    command -v fzf >/dev/null || die "--browse needs fzf"
+    [ -t 0 ] && [ -t 1 ] || die "--browse needs a terminal"
+    # fzf shows the colors (but no links) and uses 2 columns for its pointer
+    if [ -z "${NO_COLOR:-}" ]; then color=1; fi
+    width=$((width - 3))
+  fi
   json=$(jira_api POST search "$(jq -n -c --arg jql "$jql" \
     '{jql: $jql, maxResults: 500, fields: ["summary", "status", "assignee", "labels", "components"]}')")
   # who you are, to show your own tickets in another color (optional)
@@ -1078,7 +1092,34 @@ cmd_list() {
     --arg laneFilter "$laneFilter" --arg flow "${JI_STATUS_FLOW:-}" --arg sprint "$sprintName" \
     --arg statusDone "$statusDone" --arg statusMerge "$statusMerge" \
     "$JQ_LIB"$'\n'"$JQ_LIST" <<<"$json")
-  show_output "$out" "$pager"
+  if [ "$browse" = 1 ]; then browse_list "$out"; else show_output "$out" "$pager"; fi
+}
+
+# ji list --browse: the list in fzf, the ticket under the cursor (ji view) as preview
+browse_list() {
+  local self esc=$'\e'
+  self=$(printf '%q' "$(readlink -f "$0")")
+  # the title line stays on top; links (OSC 8) would only disturb fzf
+  sed "s/${esc}]8;;[^${esc}]*${esc}\\\\//g" <<<"$1" | fzf --ansi --no-sort --layout=reverse \
+    --header-lines=1 --prompt='ticket> ' --info=inline-right \
+    --preview "JI_FORCE_COLOR=1 JI_VIEW_LINES=0 $self _browse view {}" \
+    --preview-window='down,65%,border-top' \
+    --bind "enter:execute-silent($self _browse open {})" || true
+}
+
+# the ticket key of a line of the list, nothing for the title and the status lines
+browse_key() { sed -nE 's/^ +([A-Z][A-Z0-9]*-[0-9]+)( .*)?$/\1/p' <<<"$1"; }
+
+# ji _browse view|open LINE: used by fzf (preview and enter)
+cmd_browse() {
+  local what=${1:-} key
+  key=$(browse_key "${2:-}")
+  [ -n "$key" ] || return 0
+  issue=$key
+  case "$what" in
+    view) local esc=$'\e'; cmd_view | sed "s/${esc}]8;;[^${esc}]*${esc}\\\\//g" ;;
+    open) cmd_open ;;
+  esac
 }
 
 # --- ji status ---------------------------------------------------------------
@@ -1549,6 +1590,7 @@ case "$cmd" in
   assign) cmd_assign "${rest[@]}" ;;
   link) cmd_link "${rest[@]}" ;;
   comment) cmd_comment "${rest[@]}" ;;
+  _browse) cmd_browse "${rest[@]}" ;;
   -h|--help) usage ;;
   help) help_for "${rest[0]:-}" ;;
   "") usage >&2; exit 1 ;;
