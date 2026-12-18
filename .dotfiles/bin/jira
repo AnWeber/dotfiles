@@ -11,11 +11,11 @@
 #                                      list the comments of the ticket
 #        jira comment add [-m text] [-i ticket]
 #                                      add a comment (text from -m, the arguments, stdin or $EDITOR)
-#        jira list [--me|--mine] [--bug] [-s sprint] [--filter f|--prod] [--done] [--merge] [-l lane] [--pager|-b]
+#        jira list [--me|--mine] [-s sprint] [-f|--filter f] [--done] [--merge] [-l lane] [--pager|-b]
 #                                      the tickets of the current sprint (or of a jira filter),
 #                                      grouped by status
 #        jira status [-i ticket]         show the status of the ticket and where it can go
-#        jira status next [-i ticket]    move the ticket one step forward (JI_STATUS_FLOW)
+#        jira status next [-i ticket]    move the ticket one step forward (JIRA_STATUS_FLOW)
 #        jira status set <status> [-i ticket]
 #                                      move the ticket to a valid status
 #        jira start [-i ticket]          Open/Preparing/Ready -> In Progress, assign to you if nobody is
@@ -23,9 +23,10 @@
 #                                      assign the ticket (default: to you)
 #        jira work [--last] [-i ticket]  your worklogs of this month (--last: of last month) with
 #                                      the time per day and a vertical bar chart
-#        jira work add [time] [-1|-2|-N] [-i ticket]
+#        jira work add [time] [-1|-2|-N] [--to name] [-i ticket]
 #                                      add a worklog to the ticket (default 1h, e.g. 30m, 0.5h, 2h),
-#                                      -1 books it on yesterday, -2 the day before, -N N days ago
+#                                      -1 books it on yesterday, -2 the day before, -N N days ago,
+#                                      --to books it on the ticket called name in JIRA_WORK_DEFAULT
 #        jira link [-i ticket]           list all links of the ticket
 #        jira link add [-i ticket]       first link the gitlab MR of the current branch and the
 #                                      current kubectx dev space to the ticket, then list links
@@ -42,28 +43,32 @@
 # one is kept without asking.
 # The link list shows ARM tickets first, then COM tickets, then other issue links
 # and remote links (oldest first). Confluence pages, CI failure links and duplicates
-# are hidden, and only the 5 newest merge request links are shown (JI_MAX_MRS).
+# are hidden, and only the 5 newest merge request links are shown (JIRA_MAX_MRS).
 #
 # Talks to the jira REST api directly (no jira-cli needed).
 # Env: JIRA_URL        base url of jira, e.g. https://jira.example.com
 #      JIRA_API_TOKEN  api token
 #      JIRA_AUTH_TYPE  bearer or basic (default basic)
 #      JIRA_LOGIN      user name, only needed for basic auth
-#      JI_MAX_MRS      number of merge request links "jira link" lists (default 5)
-#      JI_STATUS_FLOW  statuses in their order, e.g. "Open,Preparing,Ready,In Progress,Code Review,
+#      JIRA_MAX_MRS      number of merge request links "jira link" lists (default 5)
+#      JIRA_STATUS_FLOW  statuses in their order, e.g. "Open,Preparing,Ready,In Progress,Code Review,
 #                      Testing,Ready For Merge,Done": the order of the groups in "jira list" and
 #                      the steps of "jira status next"
-#      JI_STATUS_DONE  statuses "jira list" hides until --done (comma separated, default
+#      JIRA_STATUS_DONE  statuses "jira list" hides until --done (comma separated, default
 #                      "Done,Closed,2nd Review", empty = hide none)
-#      JI_STATUS_MERGE statuses "jira list" hides until --merge (default "To Merge", empty = none)
-#      JI_LIST_FILTER_PROD  jira filter (id or exact name) "jira list --prod" shows
-#      JI_BUG_SPRINT   sprint (id or exact name) "jira list --bug" shows, e.g. "INV I - Bug Prio"
-#      JI_CACHE_TTL    seconds sprint lookups and "who am I" are cached in ~/.cache/jira (default 60,
+#      JIRA_STATUS_MERGE statuses "jira list" hides until --merge (default "To Merge", empty = none)
+#      JIRA_LIST_FILTER  names for jira filters, comma separated NAME=FILTER (id or exact name),
+#                      e.g. "PROD=123,BUGS=My saved filter": jira list -f PROD
+#      JIRA_LIST_SPRINT  names for sprints, comma separated NAME=SPRINT (id or exact name),
+#                      e.g. "BUGS=INV I - Bug Prio,CUR=9696": jira list -s BUGS
+#      JIRA_CACHE_TTL    seconds sprint lookups and "who am I" are cached in ~/.cache/jira (default 60,
 #                      0 = no cache)
-#      JI_VIEW_LINES   max terminal rows "jira view" prints (default: terminal height - 2,
+#      JIRA_VIEW_LINES   max terminal rows "jira view" prints (default: terminal height - 2,
 #                      0 = no limit; no limit when output is not a terminal)
-#      JI_PLANNED_FIELD  jira field with the planned version of an ARM ticket
+#      JIRA_PLANNED_FIELD  jira field with the planned version of an ARM ticket
 #                        (default customfield_15302 = "Planned Version")
+#      JIRA_WORK_DEFAULT  names for tickets you log time on often, comma separated NAME=TICKET,
+#                      e.g. "MEET=COM-22222,DAILY=COM-1": jira work add 2h --to MEET
 #      NO_COLOR        disable colors and clickable links
 
 set -eo pipefail
@@ -109,9 +114,9 @@ Options:
   -h, --help       show this help
 
 Environment:
-  JI_VIEW_LINES      max terminal rows to print (default: terminal height - 2,
+  JIRA_VIEW_LINES      max terminal rows to print (default: terminal height - 2,
                      0 = no limit; no limit when output is not a terminal)
-  JI_PLANNED_FIELD   jira field with the planned version (default customfield_15302)
+  JIRA_PLANNED_FIELD   jira field with the planned version (default customfield_15302)
   NO_COLOR           disable colors
 EOF
     ;;
@@ -123,10 +128,10 @@ Usage: jira status [-i ticket]
 Show or change the status of a ticket.
 
 "jira status" shows the current status and the statuses the ticket can be moved to
-(the transitions jira allows right now), the next one of $JI_STATUS_FLOW first.
+(the transitions jira allows right now), the next one of $JIRA_STATUS_FLOW first.
 
 "jira status next" moves the ticket one step forward: to the first status after the
-current one in $JI_STATUS_FLOW that jira allows right now. $JI_STATUS_FLOW is a comma
+current one in $JIRA_STATUS_FLOW that jira allows right now. $JIRA_STATUS_FLOW is a comma
 separated list of statuses in their order, e.g.
   Open,Preparing,Ready,In Progress,Code Review,Testing,Ready For Merge,Done
 It stops if the variable is not set, the current status is not in it, or no later
@@ -149,7 +154,7 @@ EOF
     ;;
     work) cat <<'EOF'
 Usage: jira work [--last] [-i ticket]
-       jira work add [time] [-1|-2|-N] [-i ticket]
+       jira work add [time] [-1|-2|-N] [--to name] [-i ticket]
 
 "jira work" only lists, it never logs time. It shows your own worklogs of this month
 (of last month with --last): every day (up to today for the current month) with the
@@ -167,8 +172,14 @@ Options:
   --last           (list) last month instead of this month
   -1, -2, -N       book the time N days ago instead of now: -1 is yesterday, -2 the
                    day before yesterday (same time of the day)
+  --to NAME        (add) book on the ticket called NAME in $JIRA_WORK_DEFAULT (or on a
+                   ticket key). Cannot be combined with -i.
   -i, --issue KEY  ticket to use (default: ticket of the current branch)
   -h, --help       show this help
+
+Environment:
+  JIRA_WORK_DEFAULT  names for tickets you log time on often, comma separated NAME=TICKET,
+                     e.g. "MEET=COM-22222,DAILY=COM-1" (names are case-insensitive)
 
 Examples:
   jira work                     what did I log this month?
@@ -177,6 +188,8 @@ Examples:
   jira work add 0.5h -i COM-1234
   jira work add 2h -1           log 2h on yesterday
   jira work add -2              log 1h on the day before yesterday
+  jira work add 2h --to MEET    log 2h on the ticket MEET of JIRA_WORK_DEFAULT
+  jira work add 30m --to daily -1
 EOF
     ;;
     list) cat <<'EOF'
@@ -186,35 +199,41 @@ The tickets of a sprint, grouped by status, one line each, ordered by priority (
 first), as a grid:
 
   In Progress (2)
-    COM-75830  Patrick Hoyer  INV,IAM  [Sperrprofile]  Summary of the ticket
-    key        assignee       component  swimlane         summary
+  !! COM-75830  Patrick Hoyer  INV,IAM  [Sperrprofile]  Summary of the ticket
+     key        assignee       component  swimlane         summary
+
+Tickets with the priority Highest are marked "!!" (red) and High "!" (yellow) in front of
+the key.
 
 The component is shortened: the first 3 letters of up to 3 components. The key is a link to the ticket. Your own tickets are yellow, unassigned ones red. The
 swimlane is the label of the ticket. Both are hidden by default: tickets in the status
-statuses of $JI_STATUS_DONE (default "Done,Closed,2nd Review", --done shows them), and
-tickets in the statuses of $JI_STATUS_MERGE (default "To Merge", --merge shows them).
+statuses of $JIRA_STATUS_DONE (default "Done,Closed,2nd Review", --done shows them), and
+tickets in the statuses of $JIRA_STATUS_MERGE (default "To Merge", --merge shows them).
 Both are comma separated lists of status names; empty means none. The title line tells
 how many are hidden.
 
-The groups are sorted like $JI_STATUS_FLOW (a comma separated list of statuses in
+The groups are sorted like $JIRA_STATUS_FLOW (a comma separated list of statuses in
 their order, e.g. "Open,Preparing,Ready,In Progress,Code Review,Testing,Ready For
 Merge,Done"). Statuses that are not in it come after, sorted by category and name.
 
 The sprint is the sprint of the ticket of -i or of the current branch. If there is
-none, jira asks. With -s or --bug another sprint is used.
+none, jira asks. With -s another sprint is used: a name from $JIRA_LIST_SPRINT (comma
+separated NAME=SPRINT, the sprint being an id or an exact name, e.g.
+"BUGS=INV I - Bug Prio,CUR=9696"), or directly an id or exact name of a sprint.
 
-With --filter (or --prod) the tickets of a saved jira filter are listed instead of a
-sprint. The filter is given by id or exact name.
+With --filter (or -f) the tickets of a saved jira filter are listed instead of a
+sprint. The filter is a name from $JIRA_LIST_FILTER (comma separated NAME=FILTER, the
+filter being an id or an exact name, e.g. "PROD=123,BUGS=My saved filter"), or directly
+an id or exact name of a jira filter.
 
 Options:
   --me             only your own tickets of the sprint (without the assignee column)
   --mine           your own tickets of all sprints (not only the current one)
-  --bug            the sprint $JI_BUG_SPRINT (id or exact name, e.g. "INV I - Bug Prio")
-  -s, --sprint S   sprint by id or exact name
-  --filter F       the tickets of the jira filter F (id or exact name) instead of a sprint
-  --prod           same as --filter "$JI_LIST_FILTER_PROD"
-  --done           also list tickets in the statuses of $JI_STATUS_DONE
-  --merge          also list tickets in $JI_STATUS_MERGE
+  -s, --sprint S   sprint S (a name of $JIRA_LIST_SPRINT, an id or an exact name)
+  -f, --filter F   the tickets of the jira filter F (a name of $JIRA_LIST_FILTER, an id or
+                   an exact name) instead of a sprint
+  --done           also list tickets in the statuses of $JIRA_STATUS_DONE
+  --merge          also list tickets in $JIRA_STATUS_MERGE
   -l, --lane NAME  only tickets with a swimlane (label) containing NAME
   --pager          show everything in a pager ($PAGER, default less)
   -b, --browse     browse the list with fzf: the ticket is shown (like jira view) in a preview
@@ -225,11 +244,11 @@ Options:
 Examples:
   jira list
   jira list --me
-  jira list --bug --me
+  jira list -s BUGS --me
   jira list -s 9696 -l sperr
   jira list --filter 12345 --me
-  jira list --prod
-  jira list --prod --browse
+  jira list -f PROD
+  jira list -f PROD --browse
 EOF
     ;;
     start) cat <<'EOF'
@@ -282,7 +301,7 @@ Options:
   -h, --help       show this help
 
 Environment:
-  JI_MAX_MRS       number of merge request links to list (default 5)
+  JIRA_MAX_MRS       number of merge request links to list (default 5)
   NO_COLOR         disable colors and clickable links
 EOF
     ;;
@@ -389,22 +408,27 @@ _jira() {
         help) _values 'command' open view work link comment status list start assign completion ;;
         work)
           if [[ $words[2] == add ]]; then
+            local -a tg
+            tg=(${(@)${(s:,:)${JIRA_WORK_DEFAULT//[[:space:]]/,}}%%=*})
             _arguments $issue \
               '-1[book the time on yesterday]' \
               '-2[book the time on the day before yesterday]' \
+              '--to[book on a ticket named in JIRA_WORK_DEFAULT]:target:{compadd -a tg}' \
               '2:work time:(1h 2h 4h 0.5h)'
           else
             _arguments $issue '--last[list last month]' '1:action:(add)'
           fi ;;
-        list) _arguments $issue \
-                '(-s --sprint --bug --filter --prod)'{-s,--sprint}'[sprint (id or exact name)]:sprint:' \
-                '(-s --sprint --bug --filter --prod)--bug[use the sprint of JI_BUG_SPRINT]' \
-                '(-s --sprint --bug --filter --prod)--filter[tickets of a jira filter (id or exact name)]:filter:' \
-                '(-s --sprint --bug --filter --prod)--prod[tickets of the filter JI_LIST_FILTER_PROD]' \
+        list)
+          local -a fl sl
+          fl=(${${(@)${(f)${JIRA_LIST_FILTER//,/$'\n'}}%%=*}//[[:space:]]/})
+          sl=(${${(@)${(f)${JIRA_LIST_SPRINT//,/$'\n'}}%%=*}//[[:space:]]/})
+          _arguments $issue \
+                '(-s --sprint -f --filter)'{-s,--sprint}'[sprint (name of JIRA_LIST_SPRINT, id or exact name)]:sprint:{compadd -a sl}' \
+                '(-s --sprint -f --filter)'{-f,--filter}'[tickets of a jira filter (name of JIRA_LIST_FILTER, id or exact name)]:filter:{compadd -a fl}' \
                 '--me[only your own tickets of the sprint]' \
                 '--mine[your own tickets of all sprints]' \
-                '--done[also list tickets in JI_STATUS_DONE]' \
-                '--merge[also list tickets in JI_STATUS_MERGE]' \
+                '--done[also list tickets in JIRA_STATUS_DONE]' \
+                '--merge[also list tickets in JIRA_STATUS_MERGE]' \
                 '(-l --lane)'{-l,--lane}'[only tickets with a swimlane (label) containing this name]:lane:' \
                 '(-b --browse)'{-b,--browse}'[browse the list with fzf and a ticket preview]' \
                 '--pager[show everything in a pager]' ;;
@@ -423,7 +447,7 @@ ZSH_COMPLETION
 fi
 
 # colors and clickable links (OSC 8) only on a terminal
-if { [ -t 1 ] || [ -n "${JI_FORCE_COLOR:-}" ]; } && [ -z "${NO_COLOR:-}" ]; then
+if { [ -t 1 ] || [ -n "${JIRA_FORCE_COLOR:-}" ]; } && [ -z "${NO_COLOR:-}" ]; then
   color=1
 else
   color=0
@@ -445,9 +469,9 @@ jira_base() {
 # --- cache -------------------------------------------------------------------
 
 # Small cache for lookups that hardly change (sprints, who you are), in ~/.cache/jira.
-# JI_CACHE_TTL = seconds an entry is used (default 60, 0 = no cache).
+# JIRA_CACHE_TTL = seconds an entry is used (default 60, 0 = no cache).
 cache_ttl() {
-  local t=${JI_CACHE_TTL:-60}
+  local t=${JIRA_CACHE_TTL:-60}
   [[ "$t" =~ ^[0-9]+$ ]] || t=60
   echo "$t"
 }
@@ -754,10 +778,10 @@ compute_limits() {
   fi
   # inside the fzf preview of "jira list --browse" the width is the one of the preview window
   if [ -n "${FZF_PREVIEW_COLUMNS:-}" ]; then width=$FZF_PREVIEW_COLUMNS; fi
-  # JI_VIEW_LINES overrides the height (0 = no limit), no limit when not printing to a terminal
-  if [ -n "${JI_VIEW_LINES:-}" ]; then
-    [[ "$JI_VIEW_LINES" =~ ^[0-9]+$ ]] || die "JI_VIEW_LINES must be a number (0 = no limit)"
-    maxRows=$JI_VIEW_LINES
+  # JIRA_VIEW_LINES overrides the height (0 = no limit), no limit when not printing to a terminal
+  if [ -n "${JIRA_VIEW_LINES:-}" ]; then
+    [[ "$JIRA_VIEW_LINES" =~ ^[0-9]+$ ]] || die "JIRA_VIEW_LINES must be a number (0 = no limit)"
+    maxRows=$JIRA_VIEW_LINES
   fi
   [ "$maxRows" -eq 0 ] || [ "$maxRows" -ge 10 ] || maxRows=10
 }
@@ -786,7 +810,7 @@ cmd_view() {
     esac
   done
   local ticket json arm="" armJson=null width maxRows
-  local plannedField=${JI_PLANNED_FIELD:-customfield_15302}
+  local plannedField=${JIRA_PLANNED_FIELD:-customfield_15302}
   compute_limits
   # --full and --pager show everything, the pager takes care of the height
   if [ "$full" = 1 ] || [ "$pager" = 1 ]; then maxRows=0; fi
@@ -922,9 +946,11 @@ ticket_sprint() {
   if [ -n "$out" ]; then cache_put "sprint-$1" "$out"; echo "$out"; fi
 }
 
-# sprint given by id or exact name, as "jql value<TAB>name" (the value is the id or the quoted name)
+# sprint given by a JIRA_LIST_SPRINT name, id or exact name, as "jql value<TAB>name"
+# (the value is the id or the quoted name)
 resolve_sprint() {
-  local what=$1
+  local what
+  what=$(alias_lookup JIRA_LIST_SPRINT "$1") || exit 1
   if [[ "$what" =~ ^[0-9]+$ ]]; then
     jira_api GET "rest/agile/1.0/sprint/$what" | jq -r '"\(.id)\t\(.name)"' || die "sprint $what not found"
   else
@@ -932,7 +958,7 @@ resolve_sprint() {
   fi
 }
 
-# sets sprintJql and sprintName (declare them local in the caller): the sprint from -s or --bug,
+# sets sprintJql and sprintName (declare them local in the caller): the sprint from -s,
 # else the sprint of the ticket, else ask
 pick_sprint() {
   local sprintArg=$1 ticket=$2 sprint="" answer
@@ -952,10 +978,33 @@ pick_sprint() {
   sprintName=${sprint#*$'\t'}
 }
 
-# jira filter given by id or exact name: sets filterJql (value for "filter = ...") and filterName
-# (declare them local in the caller)
+# Names for sprints and filters in an environment variable, e.g.
+#   JIRA_LIST_SPRINT="BUGS=INV I - Bug Prio,CUR=9696"   JIRA_LIST_FILTER="PROD=123,MINE=My filter"
+# entries NAME=VALUE (id or exact name) separated by commas or newlines.
+# alias_lookup VARIABLE NAME prints what the name stands for (names are case-insensitive);
+# anything that is not a name is printed as it is (so ids and exact names keep working).
+alias_lookup() {
+  local var=$1 want=${2^^} entry key val
+  local IFS=$',\n'
+  set -f
+  for entry in ${!var:-}; do
+    key=${entry%%=*}; val=${entry#*=}
+    key=${key#"${key%%[![:space:]]*}"}; key=${key%"${key##*[![:space:]]}"}
+    val=${val#"${val%%[![:space:]]*}"}; val=${val%"${val##*[![:space:]]}"}
+    [ -n "${entry//[[:space:]]/}" ] || continue
+    if [ "$key" = "$entry" ] || [ -z "$key" ] || [ -z "$val" ]; then
+      die "invalid entry in $var: $entry (expected NAME=VALUE, e.g. PROD=123)"
+    fi
+    if [ "${key^^}" = "$want" ]; then echo "$val"; return 0; fi
+  done
+  echo "$2"
+}
+
+# jira filter given by a JIRA_LIST_FILTER name, id or exact name: sets filterJql (value for
+# "filter = ...") and filterName (declare them local in the caller)
 filter_ref() {
-  local what=$1
+  local what
+  what=$(alias_lookup JIRA_LIST_FILTER "$1") || exit 1
   if [[ "$what" =~ ^[0-9]+$ ]]; then
     filterName=$(jira_api GET "filter/$what" | jq -r '.name // empty') || die "filter $what not found"
     [ -n "$filterName" ] || die "filter $what not found"
@@ -980,6 +1029,7 @@ def catRank: if . == "new" then 0 elif . == "done" then 2 else 1 end;
           summary: (.fields.summary // "" | gsub("^\\s+|\\s+$"; "")),
           status: .fields.status.name,
           cat: (.fields.status.statusCategory.key // ""),
+          prio: ((.fields.priority.name // "") | ascii_downcase),
           assignee: .fields.assignee.displayName,
           login: ((.fields.assignee.name // .fields.assignee.key // "") | ascii_downcase),
           lane: ((.fields.labels // []) | join(", ")),
@@ -1002,14 +1052,18 @@ def catRank: if . == "new" then 0 elif . == "done" then 2 else 1 end;
 | (if $mine == 1 then 0 else ([($cards | map((.assignee // "unassigned") | length) | max // 0), 22] | min) end) as $aw
 | (if $mine == 1 then 0 else $aw + 2 end) as $awcol
 | ($cards | map(.comp | length) | max // 0) as $cw0
-| (if $cw0 > 0 and ($width - 2 - $kw - $awcol - $cw0 - 2 - 20) >= 0 then $cw0 else 0 end) as $cw
+| (if $cw0 > 0 and ($width - 3 - $kw - $awcol - $cw0 - 2 - 20) >= 0 then $cw0 else 0 end) as $cw
 | ([($cards | map(if .lane == "" then 0 else (.lane | trunc(26) | length) + 2 end) | max // 0), 26] | min) as $lw0
-| ([[$lw0, $width - 2 - $kw - $awcol - (if $cw > 0 then $cw + 2 else 0 end) - 4 - 20] | min, 0] | max) as $lw
-| ([$width - 2 - $kw - $awcol - (if $cw > 0 then $cw + 2 else 0 end) - (if $lw > 0 then $lw + 2 else 0 end) - 2, 20] | max) as $sw
+| ([[$lw0, $width - 3 - $kw - $awcol - (if $cw > 0 then $cw + 2 else 0 end) - 4 - 20] | min, 0] | max) as $lw
+| ([$width - 3 - $kw - $awcol - (if $cw > 0 then $cw + 2 else 0 end) - (if $lw > 0 then $lw + 2 else 0 end) - 2, 20] | max) as $sw
 | def cardline:
     ((.assignee // "unassigned") | trunc($aw)) as $who
     | (if .lane != "" then "[" + (.lane | trunc(26)) + "]" else "" end | trunc($lw)) as $lane
-    | "  " + lnk($jira + "/browse/" + .key; col(P.key; .key)) + sp($kw - (.key | length))
+    # marker column in front of the key: !! highest priority, ! high priority
+    | (if .prio == "highest" then col(P.err; "!!") + " "
+       elif .prio == "high" then col(P.warn; "!") + "  "
+       else "   " end)
+      + lnk($jira + "/browse/" + .key; col(P.key; .key)) + sp($kw - (.key | length))
       + (if $mine == 1 then ""
          else "  " + col(if .assignee == null then P.err
                          elif $me != "" and .login == $me then P.em
@@ -1030,47 +1084,35 @@ EOF
 DEFAULT_STATUS_DONE="Done,Closed,2nd Review"
 
 cmd_list() {
-  local showDone=0 showMerge=0 mine=0 allSprints=0 bug=0 pager=0 laneFilter="" sprintArg="" filterArg="" prod=0 browse=0 a
+  local showDone=0 showMerge=0 mine=0 allSprints=0 pager=0 laneFilter="" sprintArg="" filterArg="" browse=0 a
   while [ $# -gt 0 ]; do
     a=$1
     case "$a" in
       --me) mine=1 ;;
       --mine) mine=1; allSprints=1 ;;
-      --bug) bug=1 ;;
-      --prod) prod=1 ;;
-      --filter) [ $# -ge 2 ] || die "$a needs a filter id or name"; filterArg=$2; shift ;;
+      -f|--filter) [ $# -ge 2 ] || die "$a needs a filrter name, id or exact name"; filterArg=$2; shift ;;
       --filter=*) filterArg=${a#--filter=} ;;
       --done) showDone=1 ;;
       --merge) showMerge=1 ;;
       --pager) pager=1 ;;
       -b|--browse) browse=1 ;;
       -l|--lane) [ $# -ge 2 ] || die "$a needs a swimlane name"; laneFilter=$2; shift ;;
-      -s|--sprint) [ $# -ge 2 ] || die "$a needs a sprint id or name"; sprintArg=$2; shift ;;
+      -s|--sprint) [ $# -ge 2 ] || die "$a needs a sprint name, id or exact name"; sprintArg=$2; shift ;;
       *) die "unknown argument for list: $a" ;;
     esac
     shift
   done
   if [ "$allSprints" = 1 ]; then
-    if [ "$bug" = 1 ] || [ -n "$sprintArg" ]; then die "--mine lists all sprints, it cannot be combined with -s or --bug"; fi
-  fi
-  if [ "$prod" = 1 ]; then
-    [ -z "$filterArg" ] || die "use either --filter or --prod"
-    [ -n "${JI_LIST_FILTER_PROD:-}" ] || die "JI_LIST_FILTER_PROD is not set (jira filter id or exact name)"
-    filterArg=$JI_LIST_FILTER_PROD
+    if [ -n "$sprintArg" ]; then die "--mine lists all sprints, it cannot be combined with -s"; fi
   fi
   if [ -n "$filterArg" ]; then
-    if [ "$bug" = 1 ] || [ -n "$sprintArg" ] || [ "$allSprints" = 1 ]; then
-      die "--filter/--prod cannot be combined with -s, --bug or --mine (use --me for your own tickets)"
+    if [ -n "$sprintArg" ] || [ "$allSprints" = 1 ]; then
+      die "--filter cannot be combined with -s or --mine (use --me for your own tickets)"
     fi
-  fi
-  if [ "$bug" = 1 ]; then
-    [ -z "$sprintArg" ] || die "use either -s or --bug"
-    [ -n "${JI_BUG_SPRINT:-}" ] || die "JI_BUG_SPRINT is not set (sprint id or exact name, e.g. \"INV I - Bug Prio\")"
-    sprintArg=$JI_BUG_SPRINT
   fi
 
   local ticket="" sprintJql sprintName filterName jql json width maxRows out meLogin=""
-  local statusDone=${JI_STATUS_DONE-$DEFAULT_STATUS_DONE} statusMerge=${JI_STATUS_MERGE-To Merge}
+  local statusDone=${JIRA_STATUS_DONE-$DEFAULT_STATUS_DONE} statusMerge=${JIRA_STATUS_MERGE-To Merge}
   if [ -n "$filterArg" ]; then
     local filterJql
     filter_ref "$filterArg"
@@ -1099,14 +1141,14 @@ cmd_list() {
     width=$((width - 3))
   fi
   json=$(jira_api POST search "$(jq -n -c --arg jql "$jql" \
-    '{jql: $jql, maxResults: 500, fields: ["summary", "status", "assignee", "labels", "components"]}')")
+    '{jql: $jql, maxResults: 500, fields: ["summary", "status", "assignee", "labels", "components", "priority"]}')")
   # who you are, to show your own tickets in another color (optional)
   if [ "$mine" != 1 ]; then
     meLogin=$(me_json 2>/dev/null | jq -r '.name // .key // empty | ascii_downcase' 2>/dev/null || true)
   fi
   out=$(jq -r --argjson color "$color" --arg reset $'\e[0m' --arg jira "$(jira_base)" --arg me "$meLogin" \
     --argjson width "$width" --argjson showDone "$showDone" --argjson showMerge "$showMerge" --argjson mine "$mine" \
-    --arg laneFilter "$laneFilter" --arg flow "${JI_STATUS_FLOW:-}" --arg sprint "$sprintName" \
+    --arg laneFilter "$laneFilter" --arg flow "${JIRA_STATUS_FLOW:-}" --arg sprint "$sprintName" \
     --arg statusDone "$statusDone" --arg statusMerge "$statusMerge" \
     "$JQ_LIB"$'\n'"$JQ_LIST" <<<"$json")
   if [ "$browse" = 1 ]; then browse_list "$out"; else show_output "$out" "$pager"; fi
@@ -1119,13 +1161,13 @@ browse_list() {
   # the title line stays on top; links (OSC 8) would only disturb fzf
   sed "s/${esc}]8;;[^${esc}]*${esc}\\\\//g" <<<"$1" | fzf --ansi --no-sort --layout=reverse \
     --header-lines=1 --prompt='ticket> ' --info=inline-right \
-    --preview "JI_FORCE_COLOR=1 JI_VIEW_LINES=0 $self _browse view {}" \
+    --preview "JIRA_FORCE_COLOR=1 JIRA_VIEW_LINES=0 $self _browse view {}" \
     --preview-window='down,65%,border-top' \
     --bind "enter:execute-silent($self _browse open {})" || true
 }
 
 # the ticket key of a line of the list, nothing for the title and the status lines
-browse_key() { sed -nE 's/^ +([A-Z][A-Z0-9]*-[0-9]+)( .*)?$/\1/p' <<<"$1"; }
+browse_key() { sed -nE 's/^[ !]+([A-Z][A-Z0-9]*-[0-9]+)( .*)?$/\1/p' <<<"$1"; }
 
 # jira _browse view|open LINE: used by fzf (preview and enter)
 cmd_browse() {
@@ -1150,11 +1192,11 @@ status_targets() {
 }
 
 # the next step: the target statuses (from $2) that come first after the current status $1 in
-# $JI_STATUS_FLOW. First line: ok, last (no later status is possible), offboard (current status
-# is not in the flow) or noflow (JI_STATUS_FLOW is not set).
+# $JIRA_STATUS_FLOW. First line: ok, last (no later status is possible), offboard (current status
+# is not in the flow) or noflow (JIRA_STATUS_FLOW is not set).
 status_next() {
-  [ -n "${JI_STATUS_FLOW:-}" ] || { echo noflow; return 0; }
-  jq -rn --arg cur "$1" --arg flow "$JI_STATUS_FLOW" --arg targets "$2" '
+  [ -n "${JIRA_STATUS_FLOW:-}" ] || { echo noflow; return 0; }
+  jq -rn --arg cur "$1" --arg flow "$JIRA_STATUS_FLOW" --arg targets "$2" '
     ($flow | split(",") | map(gsub("^\\s+|\\s+$"; "") | ascii_downcase) | map(select(. != ""))) as $f
     | def idx($n): [$f | to_entries[] | select(.value == ($n | ascii_downcase)) | .key] | .[0];
       ($targets | split("\n") | map(select(. != "") | split("\t"))) as $t
@@ -1242,9 +1284,9 @@ cmd_status() {
       state=$(status_next "$curName" "$targets")
       first=$(head -n1 <<<"$state")
       case "$first" in
-        noflow) die "JI_STATUS_FLOW is not set (e.g. \"Open,In Progress,Code Review,Done\"), use: jira status set <status>" ;;
-        offboard) die "$curName is not in JI_STATUS_FLOW, use: jira status set <status>" ;;
-        last) die "no later status of JI_STATUS_FLOW is possible for $ticket ($curName), use: jira status set <status>" ;;
+        noflow) die "JIRA_STATUS_FLOW is not set (e.g. \"Open,In Progress,Code Review,Done\"), use: jira status set <status>" ;;
+        offboard) die "$curName is not in JIRA_STATUS_FLOW, use: jira status set <status>" ;;
+        last) die "no later status of JIRA_STATUS_FLOW is possible for $ticket ($curName), use: jira status set <status>" ;;
       esac
       cands=$(tail -n +2 <<<"$state")
       count=$(wc -l <<<"$cands")
@@ -1415,7 +1457,7 @@ work_list() {
   for a in "$@"; do
     case "$a" in
       --last) last=1 ;;
-      *) die "unexpected argument for work: $a (use: jira work [--last], jira work add [time] [-1|-2])" ;;
+      *) die "unexpected argument for work: $a (use: jira work [--last], jira work add [time] [-1|-2] [--to name])" ;;
     esac
   done
   local from to jql json me logs key width maxRows
@@ -1438,22 +1480,55 @@ work_list() {
     "$JQ_LIB"$'\n'"$JQ_WORKLIST" <<<"$logs"
 }
 
-# jira work add [time] [-N]: add a worklog, N days ago if -N is given
+# JIRA_WORK_DEFAULT="MEET=COM-22222,DAILY=COM-1": names for tickets, used by "jira work add --to NAME"
+# (entries are separated by commas, spaces or newlines; the name is case-insensitive)
+# work_target NAME: print the ticket of NAME; a ticket key is accepted as it is
+work_target() {
+  local name=${1^^} entry key val names=""
+  if [[ "$name" =~ ^[A-Z][A-Z0-9]*-[0-9]+$ ]]; then echo "$name"; return 0; fi
+  local IFS=$', \t\n'
+  set -f
+  for entry in ${JIRA_WORK_DEFAULT:-}; do
+    key=${entry%%=*}; val=${entry#*=}; val=${val^^}
+    if [ "$key" = "$entry" ] || [ -z "$key" ] || ! [[ "$val" =~ ^[A-Z][A-Z0-9]*-[0-9]+$ ]]; then
+      set +f
+      die "invalid entry in JIRA_WORK_DEFAULT: $entry (expected NAME=TICKET, e.g. MEET=COM-22222)"
+    fi
+    names+="${names:+, }$key"
+    if [ "${key^^}" = "$name" ]; then set +f; echo "$val"; return 0; fi
+  done
+  set +f
+  if [ -z "$names" ]; then die "unknown target: $1 (JIRA_WORK_DEFAULT is not set, e.g. MEET=COM-22222)"; fi
+  die "unknown target: $1 (known: $names)"
+}
+
+# jira work add [time] [-N] [--to NAME]: add a worklog, N days ago if -N is given
 work_add() {
-  local workTime="" daysAgo=0 a ticket started="" when=""
-  for a in "$@"; do
+  local workTime="" daysAgo=0 a ticket started="" when="" to="" label=""
+  while [ $# -gt 0 ]; do
+    a=$1
     case "$a" in
       -[0-9]*)
         [[ "$a" =~ ^-[0-9]+$ ]] || die "invalid day offset: $a (use -1 for yesterday, -2 for the day before)"
         daysAgo=${a#-}; daysAgo=$((10#$daysAgo)) ;;
+      --to) [ $# -ge 2 ] || die "--to needs a name from JIRA_WORK_DEFAULT or a ticket"; to=$2; shift ;;
+      --to=*) to=${a#--to=} ;;
       -*) die "unknown argument for work add: $a" ;;
       *)
-        [ -z "$workTime" ] || die "usage: jira work add [time] [-1|-2|-N] [-i ticket]"
+        [ -z "$workTime" ] || die "usage: jira work add [time] [-1|-2|-N] [--to name] [-i ticket]"
         workTime=$a ;;
     esac
+    shift
   done
   workTime=${workTime:-1h}
-  ticket=$(current_ticket)
+  if [ -n "$to" ]; then
+    [ -z "$issue" ] || die "use either --to or -i"
+    ticket=$(work_target "$to")
+    label=" ($to)"
+    [ "${to^^}" != "$ticket" ] || label=""
+  else
+    ticket=$(current_ticket)
+  fi
   local body
   if [ "$daysAgo" -gt 0 ]; then
     started=$(date -d "-$daysAgo days" +%Y-%m-%dT%H:%M:%S.000%z)
@@ -1463,7 +1538,7 @@ work_add() {
     body=$(jq -n -c --arg t "$workTime" '{timeSpent: $t}')
   fi
   jira_api POST "issue/$ticket/worklog" "$body" >/dev/null
-  echo "jira: logged $workTime on $ticket$when"
+  echo "jira: logged $workTime on $ticket$label$when"
 }
 
 # jira work: list the worklogs of the week; only "jira work add" logs time
@@ -1582,8 +1657,8 @@ EOF
 
 # print all links (issue links and remote links) of a ticket
 print_links() {
-  local ticket=$1 remote issues base maxMr=${JI_MAX_MRS:-5}
-  [[ "$maxMr" =~ ^[0-9]+$ ]] || die "JI_MAX_MRS must be a number"
+  local ticket=$1 remote issues base maxMr=${JIRA_MAX_MRS:-5}
+  [[ "$maxMr" =~ ^[0-9]+$ ]] || die "JIRA_MAX_MRS must be a number"
   base=$(jira_base)
   remote=$(jira_api GET "issue/$ticket/remotelink")
   issues=$(jira_api GET "issue/$ticket?fields=issuelinks")

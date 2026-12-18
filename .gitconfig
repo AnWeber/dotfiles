@@ -3,8 +3,7 @@
   email = weber.andreas@gmail.com
 [branch]
   sort = -committerdate
-[commit]
-	gpgsign = true
+
 [color]
   ui = auto
 [column]
