@@ -21,8 +21,11 @@
 #        jira start [-i ticket]          Open/Preparing/Ready -> In Progress, assign to you if nobody is
 #        jira assign [me|none|user] [-i ticket]
 #                                      assign the ticket (default: to you)
-#        jira work [time] [-i ticket]    add a worklog to the ticket (default 1h, e.g. 30m, 0.5h, 2h)
-#        jira work list [--week]         your worklogs of today (or since monday) with the time per day
+#        jira work [--last] [-i ticket]  your worklogs of this month (--last: of last month) with
+#                                      the time per day and a vertical bar chart
+#        jira work add [time] [-1|-2|-N] [-i ticket]
+#                                      add a worklog to the ticket (default 1h, e.g. 30m, 0.5h, 2h),
+#                                      -1 books it on yesterday, -2 the day before, -N N days ago
 #        jira link [-i ticket]           list all links of the ticket
 #        jira link add [-i ticket]       first link the gitlab MR of the current branch and the
 #                                      current kubectx dev space to the ticket, then list links
@@ -145,28 +148,35 @@ Examples:
 EOF
     ;;
     work) cat <<'EOF'
-Usage: jira work [time] [-i ticket]
-       jira work list [--week] [-i ticket]
+Usage: jira work [--last] [-i ticket]
+       jira work add [time] [-1|-2|-N] [-i ticket]
 
-Add a worklog to a ticket.
+"jira work" only lists, it never logs time. It shows your own worklogs of this month
+(of last month with --last): every day (up to today for the current month) with the
+tickets and the time you logged on them, the time per week, the total, and then a
+vertical bar chart with one column per day (full height = the biggest day, at least
+8h) and a dotted line at 8h. Days without time are shown as 0m, saturday and sunday
+only if you logged time on them. With -i only that ticket is listed.
 
-"jira work list" lists your own worklogs of today, or of this week (since monday) with
---week: per day the tickets with the time you logged on them, the time per day and,
-for several days, the total. With -i only that ticket is listed.
+"jira work add" adds a worklog to a ticket.
 
 Arguments:
   time             time spent, e.g. 30m, 0.5h, 1h, 2h (default: 1h)
 
 Options:
-  --week           (list) since monday instead of today only
+  --last           (list) last month instead of this month
+  -1, -2, -N       book the time N days ago instead of now: -1 is yesterday, -2 the
+                   day before yesterday (same time of the day)
   -i, --issue KEY  ticket to use (default: ticket of the current branch)
   -h, --help       show this help
 
 Examples:
-  jira work             log 1h on the ticket of the current branch
-  jira work 0.5h -i COM-1234
-  jira work list        what did I log today?
-  jira work list --week
+  jira work                     what did I log this month?
+  jira work --last              and last month?
+  jira work add                 log 1h on the ticket of the current branch
+  jira work add 0.5h -i COM-1234
+  jira work add 2h -1           log 2h on yesterday
+  jira work add -2              log 1h on the day before yesterday
 EOF
     ;;
     list) cat <<'EOF'
@@ -340,7 +350,7 @@ _jira() {
       cmds=(
         'open:open the ticket in the browser'
         'view:show the ticket in the terminal'
-        'work:add a worklog to the ticket'
+        'work:list your worklogs of the month ("work add": add one)'
         'status:show or change the status of the ticket ("status next", "status set")'
         'list:the tickets of the current sprint, grouped by status'
         'start:move the ticket to In Progress and assign it to you'
@@ -377,8 +387,15 @@ _jira() {
             _arguments $issue '1:action:(next set)'
           fi ;;
         help) _values 'command' open view work link comment status list start assign completion ;;
-        work) _arguments $issue '1:work time:(1h 2h 4h 0.5h list)' \
-                '--week[(list) worklogs since monday]' ;;
+        work)
+          if [[ $words[2] == add ]]; then
+            _arguments $issue \
+              '-1[book the time on yesterday]' \
+              '-2[book the time on the day before yesterday]' \
+              '2:work time:(1h 2h 4h 0.5h)'
+          else
+            _arguments $issue '--last[list last month]' '1:action:(add)'
+          fi ;;
         list) _arguments $issue \
                 '(-s --sprint --bug --filter --prod)'{-s,--sprint}'[sprint (id or exact name)]:sprint:' \
                 '(-s --sprint --bug --filter --prod)--bug[use the sprint of JI_BUG_SPRINT]' \
@@ -1309,7 +1326,7 @@ cmd_assign() {
 
 # --- jira work -----------------------------------------------------------------
 
-# jira work list [--week]: your worklogs, grouped by day
+# jira work: your worklogs of this (or the last) month, grouped by day
 JQ_WORKLIST=$(cat <<'EOF'
 def padr($n): . + sp([$n - length, 0] | max);
 def hm: (. / 60 | floor) as $m
@@ -1318,41 +1335,97 @@ def hm: (. / 60 | floor) as $m
 
 ($issues | map({(.key): (.fields.summary // "" | gsub("^\\s+|\\s+$"; ""))}) | add // {}) as $sum
 | [.[] | .key as $k | (.worklogs // [])[]
-   | select(((.author.name // .author.key // "") | ascii_downcase) == $me and (.started[0:10] >= $from))
+   | select(((.author.name // .author.key // "") | ascii_downcase) == $me
+            and (.started[0:10] >= $from) and (.started[0:10] <= $to))
    | {date: .started[0:10], key: $k, secs: .timeSpentSeconds}] as $w
 | ($w | map(.key | length) | max // 0) as $kw
-| ($w | group_by(.date)) as $days
-| (col(P.head; "Worklogs " + (if $week == 1 then "since \($from)" else "today (\($from))" end))),
-  (if ($w | length) == 0 then col(P.dim; "(none)")
-   else
-     ($days[]
-      | col(P.head; ((.[0].date + "T00:00:00Z") | fromdate | strftime("%a %Y-%m-%d")))
-        + col(P.dim; "  " + ([.[].secs] | add | hm)),
-        (group_by(.key)[]
+| ($w | group_by(.date) | map({(.[0].date): .}) | add // {}) as $byDate
+# every day of the month, monday based week number
+| def ep: . + "T00:00:00Z" | fromdate;
+  def weekKey: ((ep / 86400 | floor) + 3) / 7 | floor;
+  def weekend: (ep | gmtime[6]) as $d | $d == 0 or $d == 6;
+  def daySecs: [($byDate[.] // [])[] | .secs] | add // 0;
+  # up to today (or the last logged day), but not beyond the end of the month
+  ([$to, ([$today] + ($w | map(.date)) | max)] | min) as $last
+| [range($from | ep; ($last | ep) + 1; 86400) | strftime("%Y-%m-%d")] as $dayList
+# vertical bar chart: one column per day, $H rows high; the full height is the biggest
+# day, but at least 8 hours. Saturday and sunday only if time was logged on them.
+| ([([$byDate | keys[] | daySecs] | max // 0), 8 * 3600] | max) as $scale
+| 8 as $H
+| ($dayList | map(select(daySecs > 0 or (weekend | not)))) as $shown
+| ($shown | length) as $n
+| ($shown | map(weekKey) | unique | length) as $nweeks
+| (($scale | hm | length) + 1) as $lw
+| (if $lw + $n * 3 + $nweeks <= $width then 3 else 2 end) as $cw
+| def padl($n): sp([$n - length, 0] | max) + .;
+  def cell($d; $r):
+    ($d | daySecs) as $s
+    | ([[($s / $scale * $H * 8 | round) - $r * 8, 0] | max, 8] | min) as $e
+    | if $e > 0 then ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][$e - 1]
+      elif $r == 0 and $s > 0 then "▁"
+      else " " end;
+  # one text line of the chart: $f gives the text of a day column (without the gap)
+  # $mark: the row of the 8h line, which is also drawn in the gaps
+  def chartline($label; $mark; f):
+    (if $mark then col(P.dim; "╌") else " " end) as $gap
+    | (col(P.dim; $label | padl($lw))
+       + ($shown | to_entries | map(
+            .key as $i | .value as $d
+            | (if $i > 0 and ($d | weekKey) != ($shown[$i - 1] | weekKey) then $gap else "" end)
+            + ($d | f) + $gap) | join(""))) | sub("\\s+$"; "");
+  # the 8h line is in the row whose top edge is 8h
+  ([(8 * 3600 / $scale * $H | round) - 1, 0] | max) as $r8
+  | def chart:
+    (range($H - 1; -1; -1) as $r
+     | ($r == $r8) as $mark
+     | chartline(if $r == $H - 1 and $r8 != $r then ($scale | hm)
+                 elif $mark then "8h" else "" end;
+                 $mark;
+                 . as $d | cell($d; $r) as $c
+                 | if $c != " " then col(P.ok; rep($c; $cw - 1))
+                   elif $mark then col(P.dim; rep("╌"; $cw - 1))
+                   else sp($cw - 1) end)),
+    # narrow terminal (2 columns per day): only the first letter of the weekday
+    (if $cw == 3 then chartline(""; false; (ep | strftime("%a"))[0:2] | col(P.dim; .)),
+                      chartline(""; false; ep | strftime("%d") | col(P.dim; .))
+     else chartline(""; false; (ep | strftime("%a"))[0:1] | col(P.dim; .)) end);
+  (col(P.head; "Worklogs of " + ($from | ep | strftime("%B %Y")))),
+  ($dayList | group_by(weekKey)[] | . as $wk
+   | ($wk[]
+      | . as $d
+      | ($byDate[$d] // []) as $items
+      | ($d | daySecs) as $secs
+      | select($secs > 0 or ($d | weekend | not))
+      | col(if $secs == 0 then P.dim else P.head end;
+            (($d | ep) | strftime("%a %Y-%m-%d")))
+        + col(P.dim; "  " + ($secs | hm)),
+        ($items | group_by(.key)[]
          | {key: .[0].key, secs: ([.[].secs] | add)}
          | "  " + lnk($jira + "/browse/" + .key; col(P.key; .key)) + sp($kw - (.key | length))
            + "  " + col(P.ok; (.secs | hm) | padr(7))
            + "  " + col(P.sum; ($sum[.key] // "") | trunc([$width - 2 - $kw - 9 - 2, 20] | max)))),
-     (if ($days | length) > 1
-      then col(P.head; "Total") + col(P.dim; "  " + ($w | map(.secs) | add | hm)) else empty end)
-   end)
+     col(P.dim; "  week \($wk[0] | ep | strftime("%V"))  " + ([$wk[] | daySecs] | add | hm))),
+  col(P.head; "Total") + col(P.dim; "  " + ($w | map(.secs) | add // 0 | hm)),
+  (if $n > 0 then "", chart else empty end)
 EOF
 )
 
 work_list() {
-  local week=0 a
+  local last=0 a
   for a in "$@"; do
     case "$a" in
-      --week) week=1 ;;
-      *) die "unknown argument for work list: $a (use: jira work list [--week])" ;;
+      --last) last=1 ;;
+      *) die "unexpected argument for work: $a (use: jira work [--last], jira work add [time] [-1|-2])" ;;
     esac
   done
-  local from jql json me logs key width maxRows
-  from=$(date +%F)
-  if [ "$week" = 1 ]; then from=$(date -d "-$(( $(date +%u) - 1 )) days" +%F); fi
-  jql="worklogAuthor = currentUser() AND worklogDate >= \"$from\""
+  local from to jql json me logs key width maxRows
+  # the current month, or the month before with --last (from the 1st to the last day)
+  from=$(date +%Y-%m-01)
+  if [ "$last" = 1 ]; then from=$(date -d "$from -1 month" +%F); fi
+  to=$(date -d "$from +1 month -1 day" +%F)
+  jql="worklogAuthor = currentUser() AND worklogDate >= \"$from\" AND worklogDate <= \"$to\""
   if [ -n "$issue" ]; then jql+=" AND key = $issue"; fi
-  json=$(jira_api POST search "$(jq -n -c --arg jql "$jql" '{jql: $jql, maxResults: 100, fields: ["summary"]}')")
+  json=$(jira_api POST search "$(jq -n -c --arg jql "$jql" '{jql: $jql, maxResults: 500, fields: ["summary"]}')")
   me=$(me_json | jq -r '.name // .key // empty | ascii_downcase')
   [ -n "$me" ] || die "could not find out who you are"
   logs=$(while read -r key; do
@@ -1361,17 +1434,44 @@ work_list() {
   compute_limits
   jq -r --argjson color "$color" --arg reset $'\e[0m' --arg jira "$(jira_base)" \
     --argjson width "$width" --argjson issues "$(jq -c '.issues' <<<"$json")" \
-    --arg me "$me" --arg from "$from" --argjson week "$week" \
+    --arg me "$me" --arg from "$from" --arg to "$to" --arg today "$(date +%F)" \
     "$JQ_LIB"$'\n'"$JQ_WORKLIST" <<<"$logs"
 }
 
-cmd_work() {
-  if [ "${1:-}" = list ]; then shift; work_list "$@"; return; fi
-  [ $# -le 1 ] || die "usage: jira work [time] [-i ticket]  or  jira work list [--week]"
-  local workTime=${1:-1h} ticket
+# jira work add [time] [-N]: add a worklog, N days ago if -N is given
+work_add() {
+  local workTime="" daysAgo=0 a ticket started="" when=""
+  for a in "$@"; do
+    case "$a" in
+      -[0-9]*)
+        [[ "$a" =~ ^-[0-9]+$ ]] || die "invalid day offset: $a (use -1 for yesterday, -2 for the day before)"
+        daysAgo=${a#-}; daysAgo=$((10#$daysAgo)) ;;
+      -*) die "unknown argument for work add: $a" ;;
+      *)
+        [ -z "$workTime" ] || die "usage: jira work add [time] [-1|-2|-N] [-i ticket]"
+        workTime=$a ;;
+    esac
+  done
+  workTime=${workTime:-1h}
   ticket=$(current_ticket)
-  jira_api POST "issue/$ticket/worklog" "$(jq -n -c --arg t "$workTime" '{timeSpent: $t}')" >/dev/null
-  echo "jira: logged $workTime on $ticket"
+  local body
+  if [ "$daysAgo" -gt 0 ]; then
+    started=$(date -d "-$daysAgo days" +%Y-%m-%dT%H:%M:%S.000%z)
+    when=" on $(date -d "-$daysAgo days" '+%a %F')"
+    body=$(jq -n -c --arg t "$workTime" --arg s "$started" '{timeSpent: $t, started: $s}')
+  else
+    body=$(jq -n -c --arg t "$workTime" '{timeSpent: $t}')
+  fi
+  jira_api POST "issue/$ticket/worklog" "$body" >/dev/null
+  echo "jira: logged $workTime on $ticket$when"
+}
+
+# jira work: list the worklogs of the week; only "jira work add" logs time
+cmd_work() {
+  case "${1:-}" in
+    add) shift; work_add "$@" ;;
+    *) work_list "$@" ;;
+  esac
 }
 
 # --- jira link -----------------------------------------------------------------
