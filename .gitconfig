@@ -3,6 +3,8 @@
   email = weber.andreas@gmail.com
 [branch]
   sort = -committerdate
+[commit]
+	gpgsign = true
 [color]
   ui = auto
 [column]
@@ -171,4 +173,3 @@
 [credential "https://vcs01.rsint.net"]
 	helper =
 	helper = !/home/web_andr/.asdf/installs/glab/1.93.0/bin/glab auth git-credential
-

@@ -1,7 +1,7 @@
 [user]
 	name = Andreas Weber
 	email = weber.andreas@gmail.com
-	signingkey = E7BA24AB
+	signingkey = 275DF151B8E889D6
 
 [gpg]
 	program = /usr/bin/gpg
